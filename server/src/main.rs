@@ -28,7 +28,15 @@ mod app {
         #[cfg(not(windows))]
         let attached_console = true;
 
-        let lock_path = std::env::temp_dir().join("stream-server.lock");
+        // Extension: per-port lock file so multiple instances
+        // (e.g. a dev instance on another port) don't block each other.
+        let port = std::env::var("STREAM_SERVER_PORT").ok().unwrap_or_default();
+        let lock_name = if port.is_empty() {
+            "stream-server.lock".to_string()
+        } else {
+            format!("stream-server-{port}.lock")
+        };
+        let lock_path = std::env::temp_dir().join(lock_name);
         let mut lockfile = LockFile::open(&lock_path)?;
 
         if !lockfile.try_lock()? {
@@ -101,6 +109,8 @@ mod app {
                 let mut cfg = stream_server::ServerConfig::binary_default();
                 cfg.use_tui = use_tui;
                 cfg.exit_process_on_shutdown_timeout = false;
+                apply_port_override(&mut cfg);
+                apply_download_dir_override(&mut cfg);
 
                 match rt.block_on(stream_server::run_with_tray_stats(
                     cfg,
@@ -222,8 +232,36 @@ mod app {
         let (_tx, rx) = tokio::sync::mpsc::channel(1);
         let mut cfg = stream_server::ServerConfig::binary_default();
         cfg.use_tui = use_tui;
+        apply_port_override(&mut cfg);
+        apply_download_dir_override(&mut cfg);
         let _ = rt.block_on(stream_server::run(cfg, rx, None))?;
         Ok(())
+    }
+
+    /// Extension: allow overriding the HTTP port (the default
+    /// 11470 collides with the official Stremio server.js). Also overrides the
+    /// public base URL — binary_default() hardcodes
+    /// `http://127.0.0.1:11470`, and HLS playlists embed that URL for segments;
+    /// without this fix every segment 404s on the official Stremio server.
+    fn apply_port_override(cfg: &mut stream_server::ServerConfig) {
+        if let Ok(port) = std::env::var("STREAM_SERVER_PORT") {
+            if let Ok(port) = port.parse::<u16>() {
+                cfg.http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                cfg.public_base_url = Some(format!("http://127.0.0.1:{port}"));
+            }
+        }
+    }
+
+    /// Extension: choose where torrent data (and the librqbit
+    /// session state under it) is stored. Downloads land in
+    /// `<dir>/rqbit-downloads`; session resume state in `<dir>/rqbit-downloads/.cache`.
+    fn apply_download_dir_override(cfg: &mut stream_server::ServerConfig) {
+        if let Ok(dir) = std::env::var("STREAM_SERVER_DOWNLOAD_DIR") {
+            let dir = dir.trim().to_string();
+            if !dir.is_empty() {
+                cfg.cache_dir = Some(std::path::PathBuf::from(dir));
+            }
+        }
     }
 
     fn is_missing_ffmpeg_error(err: &anyhow::Error) -> bool {

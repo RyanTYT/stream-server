@@ -767,6 +767,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(root_redirect))
         .route("/heartbeat", get(routes::system::heartbeat))
+        .route("/identity", get(routes::system::identity))
         .route("/stats.json", get(routes::system::get_stats))
         .route("/network-info", get(routes::system::network_info))
         .nest("/update", routes::update::router())

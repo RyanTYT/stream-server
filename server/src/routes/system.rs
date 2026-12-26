@@ -72,6 +72,15 @@ pub async fn heartbeat() -> impl IntoResponse {
     Json(json!({ "success": true }))
 }
 
+/// Extension: identity probe. Official Stremio server.js has no
+/// /identity route, so the Tauri shell and the frontend use this to tell a
+/// live instance of this server apart from a foreign listener (e.g. the
+/// Stremio 2 desktop app, whose node server occupies 11470) on the same port
+/// range. Probe = GET /identity + check the marker string.
+pub async fn identity() -> impl IntoResponse {
+    Json(json!({ "server": "extended-stream-server" }))
+}
+
 pub async fn network_info() -> impl IntoResponse {
     let mut interfaces = Vec::new();
     if let Ok(if_addrs) = if_addrs::get_if_addrs() {
