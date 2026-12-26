@@ -21,6 +21,7 @@ pub mod metadata_cache;
 pub mod metadata_pins;
 pub mod piece_cache;
 pub mod piece_waiter;
+pub mod process_registry;
 pub mod subtitles;
 pub mod tracker_prober;
 pub mod trackers;
@@ -604,8 +605,13 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
     }
 
     pub async fn remove_engine(&self, info_hash: &str) {
-        let mut engines = self.engines.write().await;
-        engines.remove(&info_hash.to_lowercase());
+        let hash = info_hash.to_lowercase();
+        let engine = self.engines.write().await.remove(&hash);
+        // Extension: engine death also kills its ffmpeg
+        // children (see remove_engine_with_files).
+        if let Some(engine) = engine {
+            engine.child_procs.kill_all().await;
+        }
     }
 
     /// Extension: remove the engine AND stop the torrent in the
@@ -614,6 +620,13 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
     pub async fn remove_engine_with_files(&self, info_hash: &str, delete_files: bool) {
         let hash = info_hash.to_lowercase();
         let engine = self.engines.write().await.remove(&hash);
+        if let Some(engine) = engine {
+            // Kill every ffmpeg process this engine spawned (probes, HLS
+            // transcodes) BEFORE stopping the torrent: their inputs (stream
+            // URLs / file paths) die with it, and a stalled probe must not
+            // survive its engine.
+            engine.child_procs.kill_all().await;
+        }
         if let Err(e) = self.backend.remove_torrent(&hash, delete_files).await {
             tracing::warn!(
                 info_hash = %hash,

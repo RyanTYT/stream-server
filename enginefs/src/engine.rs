@@ -37,6 +37,9 @@ pub struct Engine<H: TorrentHandle> {
     /// Whether this torrent was paused by the idle seeding-disabled policy.
     /// A new playback request resumes it before making a file wanted.
     pub idle_paused: AtomicBool,
+    /// Extension: every ffmpeg process spawned for this engine
+    /// (probes, HLS transcodes), killed together when the engine is removed.
+    pub child_procs: Arc<crate::process_registry::ChildRegistry>,
 }
 
 impl<H: TorrentHandle> Engine<H> {
@@ -55,6 +58,7 @@ impl<H: TorrentHandle> Engine<H> {
                 .max_capacity(64 * 1024 * 1024) // 64MB cache per engine
                 .build(),
             idle_paused: AtomicBool::new(false),
+            child_procs: crate::process_registry::ChildRegistry::new(),
         }
     }
 
@@ -162,7 +166,10 @@ impl<H: TorrentHandle> Engine<H> {
         };
 
         let probe_start = Instant::now();
-        let mut res = crate::hls::HlsEngine::probe_video(&probe_path).await?;
+        // Extension: register the probe's ffmpeg with this
+        // engine so engine removal kills it (no stalled decoders).
+        let mut res =
+            crate::hls::HlsEngine::probe_video(&probe_path, Some(&self.child_procs)).await?;
         tracing::debug!(
             "startup: probe finished in {:?} via {} (streams={}, duration={:.2}s, total={:?})",
             probe_start.elapsed(),
@@ -180,7 +187,8 @@ impl<H: TorrentHandle> Engine<H> {
                 "Local file probe did not produce playable HLS metadata; retrying via stream URL"
             );
             let stream_probe_start = Instant::now();
-            let stream_res = crate::hls::HlsEngine::probe_video(fallback_url).await?;
+            let stream_res =
+                crate::hls::HlsEngine::probe_video(fallback_url, Some(&self.child_procs)).await?;
             tracing::info!(
                 "startup: fallback stream probe finished in {:?} (streams={}, duration={:.2}s, total={:?})",
                 stream_probe_start.elapsed(),

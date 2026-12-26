@@ -542,6 +542,7 @@ async fn get_segment(
             duration,
             audio_idx,
             &config,
+            Some(&engine.child_procs),
         )
         .await
         {
@@ -561,6 +562,7 @@ async fn get_segment(
             start,
             duration,
             &config,
+            Some(&engine.child_procs),
         )
         .await
         {
@@ -574,6 +576,7 @@ async fn get_segment(
                         start,
                         duration,
                         &config,
+                        Some(&engine.child_procs),
                     )
                     .await
                     {
@@ -594,7 +597,7 @@ async fn get_segment(
     if audio_track_idx.is_none() && config.uses_hardware_encoder() {
         let mut startup_failed = false;
         for _ in 0..10 {
-            match child.inner.try_wait() {
+            match child.inner.try_wait().await {
                 Ok(Some(status)) => {
                     if !status.success() {
                         startup_failed = true;
@@ -619,6 +622,7 @@ async fn get_segment(
                 start,
                 duration,
                 &config,
+                Some(&engine.child_procs),
             )
             .await
             {
@@ -630,7 +634,7 @@ async fn get_segment(
         }
     }
 
-    let stdout = match enginefs::hls::TranscodeStream::new(child) {
+    let stdout = match enginefs::hls::TranscodeStream::new(child).await {
         Some(s) => s,
         None => return (StatusCode::INTERNAL_SERVER_ERROR, "No stdout").into_response(),
     };

@@ -141,15 +141,7 @@ pub struct HlsEngine;
 
 #[derive(Debug)]
 pub struct TranscodeProcess {
-    pub inner: tokio::process::Child,
-}
-
-impl Drop for TranscodeProcess {
-    fn drop(&mut self) {
-        // Kill the ffmpeg process when the handle is dropped
-        let _ = self.inner.start_kill();
-        tracing::debug!("TranscodeProcess dropped, killed ffmpeg process");
-    }
+    pub inner: crate::process_registry::TrackedChild,
 }
 
 impl TranscodeProcess {
@@ -164,8 +156,8 @@ pub struct TranscodeStream {
 }
 
 impl TranscodeStream {
-    pub fn new(mut process: TranscodeProcess) -> Option<Self> {
-        let stdout = process.inner.stdout.take()?;
+    pub async fn new(process: TranscodeProcess) -> Option<Self> {
+        let stdout = process.inner.stdout_take().await?;
         Some(Self {
             _process: process,
             stdout,
@@ -184,7 +176,20 @@ impl AsyncRead for TranscodeStream {
 }
 
 impl HlsEngine {
-    pub async fn probe_video(file_path: &str) -> Result<ProbeResult> {
+    pub async fn probe_video(
+        file_path: &str,
+        registry: Option<&std::sync::Arc<crate::process_registry::ChildRegistry>>,
+    ) -> Result<ProbeResult> {
+        // Extension: when no engine registry is available, use a
+        // throwaway one so the child still dies when the probe handle drops.
+        let owned_registry;
+        let registry = match registry {
+            Some(r) => r,
+            None => {
+                owned_registry = crate::process_registry::ChildRegistry::new();
+                &owned_registry
+            }
+        };
         // Start with a tiny probe budget so startup can happen quickly, then retry only
         // when the first pass does not reveal enough metadata.
         let attempts = [
@@ -195,7 +200,8 @@ impl HlsEngine {
 
         for (attempt_idx, (analyzeduration, probesize)) in attempts.iter().copied().enumerate() {
             let probe =
-                Self::probe_video_with_limits(file_path, analyzeduration, probesize).await?;
+                Self::probe_video_with_limits(file_path, analyzeduration, probesize, registry)
+                    .await?;
             let has_streams = !probe.streams.is_empty();
             let knows_container = probe.container != "unknown";
             if has_streams && knows_container {
@@ -215,13 +221,14 @@ impl HlsEngine {
             );
         }
 
-        Self::probe_video_with_limits(file_path, 5_000_000, 5_000_000).await
+        Self::probe_video_with_limits(file_path, 5_000_000, 5_000_000, registry).await
     }
 
     async fn probe_video_with_limits(
         file_path: &str,
         analyzeduration: u64,
         probesize: u64,
+        registry: &std::sync::Arc<crate::process_registry::ChildRegistry>,
     ) -> Result<ProbeResult> {
         let mut cmd = Command::new("ffmpeg");
         cmd.arg("-analyzeduration").arg(analyzeduration.to_string());
@@ -238,6 +245,15 @@ impl HlsEngine {
         );
         let mut child = cmd.spawn().context("Failed to spawn ffmpeg")?;
         let stderr = child.stderr.take().context("Failed to capture stderr")?;
+        // Extension: register the probe child so engine removal
+        // kills it instead of leaving it stalled on a stream that can never
+        // produce the requested pieces. `kill_on_drop` also covers the cancel
+        // path: when the probing request is aborted (client disconnect,
+        // shutdown), the dropped future would otherwise deregister the child
+        // and leave the stalled ffmpeg orphaned — so cancellation must kill.
+        // For a probe that finished normally the kill is a no-op (already
+        // exited), so this is safe for both paths.
+        let child = registry.track(child, true).await;
         let mut reader = BufReader::new(stderr).lines();
 
         let mut duration = 0.0;
@@ -332,7 +348,6 @@ impl HlsEngine {
 
         let status = child.wait().await;
         tracing::debug!("ffmpeg probe finished with status: {:?}", status);
-
         Ok(ProbeResult {
             duration,
             container,
@@ -523,6 +538,7 @@ impl HlsEngine {
         start: f64,
         duration: f64,
         config: &TranscodeConfig,
+        registry: Option<&std::sync::Arc<crate::process_registry::ChildRegistry>>,
     ) -> anyhow::Result<TranscodeProcess> {
         let mut cmd = tokio::process::Command::new("ffmpeg");
         configure_low_impact_ffmpeg(&mut cmd);
@@ -705,6 +721,18 @@ impl HlsEngine {
             });
         }
 
+        // Extension: register with the engine so engine removal
+        // kills this transcoder too (client may outlive the engine).
+        let owned_registry;
+        let registry = match registry {
+            Some(r) => r,
+            None => {
+                owned_registry = crate::process_registry::ChildRegistry::new();
+                &owned_registry
+            }
+        };
+        let child = registry.track(child, true).await;
+
         Ok(TranscodeProcess { inner: child })
     }
 
@@ -716,6 +744,7 @@ impl HlsEngine {
         duration: f64,
         audio_stream_index: usize,
         config: &TranscodeConfig,
+        registry: Option<&std::sync::Arc<crate::process_registry::ChildRegistry>>,
     ) -> anyhow::Result<TranscodeProcess> {
         let mut cmd = tokio::process::Command::new("ffmpeg");
         configure_low_impact_ffmpeg(&mut cmd);
@@ -804,6 +833,18 @@ impl HlsEngine {
                 }
             });
         }
+
+        // Extension: register with the engine so engine removal
+        // kills this transcoder too (client may outlive the engine).
+        let owned_registry;
+        let registry = match registry {
+            Some(r) => r,
+            None => {
+                owned_registry = crate::process_registry::ChildRegistry::new();
+                &owned_registry
+            }
+        };
+        let child = registry.track(child, true).await;
 
         Ok(TranscodeProcess { inner: child })
     }
