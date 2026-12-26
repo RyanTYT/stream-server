@@ -102,6 +102,42 @@ pub async fn remove_all_engines(
     Json(json!({}))
 }
 
+/// Extension: explicit pause of a torrent engine.
+pub async fn pause_engine(
+    State(state): State<AppState>,
+    axum::extract::Path(info_hash): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    match state
+        .stream_engine()
+        .get_engine(&info_hash.to_lowercase())
+        .await
+    {
+        Some(engine) => match engine.handle.pause_torrent().await {
+            Ok(()) => Json(json!({ "success": true })),
+            Err(e) => Json(json!({ "error": { "message": e.to_string() } })),
+        },
+        None => Json(json!({ "error": { "message": "there is no engine with this info hash" } })),
+    }
+}
+
+/// Extension: explicit resume of a torrent engine.
+pub async fn resume_engine(
+    State(state): State<AppState>,
+    axum::extract::Path(info_hash): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    match state
+        .stream_engine()
+        .get_engine(&info_hash.to_lowercase())
+        .await
+    {
+        Some(engine) => match engine.handle.resume_torrent().await {
+            Ok(()) => Json(json!({ "success": true })),
+            Err(e) => Json(json!({ "error": { "message": e.to_string() } })),
+        },
+        None => Json(json!({ "error": { "message": "there is no engine with this info hash" } })),
+    }
+}
+
 /// Stremio-core /{infoHash}/create endpoint for magnet links
 #[derive(Deserialize)]
 pub struct CreateMagnetRequest {

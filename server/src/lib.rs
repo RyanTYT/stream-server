@@ -792,6 +792,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .nest("/{ipc_key}/downloader", routes::downloader::router())
         .route("/{infoHash}/remove", get(routes::engine::remove_engine))
+        // Extension: explicit torrent pause/resume for the
+        // Download Manager.
+        .route("/{infoHash}/pause", get(routes::engine::pause_engine))
+        .route("/{infoHash}/resume", get(routes::engine::resume_engine))
         .route(
             "/{infoHash}/stats.json",
             get(routes::system::get_engine_stats),
