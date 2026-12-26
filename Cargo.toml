@@ -17,3 +17,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Vendored librqbit (patched: public chunk-tracker access for per-file progress).
+[patch.crates-io]
+librqbit = { path = "librqbit" }
