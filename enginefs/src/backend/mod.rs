@@ -41,6 +41,10 @@ pub trait TorrentBackend: Send + Sync {
     async fn list_torrents(&self) -> Vec<String>;
     async fn memory_diagnostics(&self) -> BackendMemoryDiagnostics;
     fn set_seeding_enabled(&self, _enabled: bool) {}
+    /// Extension: apply per-peer timeout options for future torrent spawns
+    /// (Stremio speed profile → rqbit `AddTorrentOptions::peer_opts`;
+    /// libtorrent ignores this — it reads the profile directly).
+    fn set_peer_spawn_opts(&self, _connect_timeout_ms: u64, _read_write_timeout_ms: u64) {}
 }
 
 #[async_trait::async_trait]
@@ -50,6 +54,7 @@ pub trait TorrentHandle: Send + Sync + Clone {
 
     async fn stats(&self) -> EngineStats;
     async fn add_trackers(&self, trackers: Vec<String>) -> Result<()>;
+
     /// Cheap check for whether the torrent has finished downloading its wanted
     /// data. Unlike `stats()`, this must not rebuild the full statistics or walk
     /// every piece -- it is called on the hot stream-start path. Defaults to

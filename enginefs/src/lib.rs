@@ -1,6 +1,8 @@
 use crate::engine::Engine;
 use anyhow::Result;
 use std::collections::HashMap;
+#[cfg(all(feature = "librqbit", not(feature = "libtorrent")))]
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,6 +96,16 @@ pub struct BackendEngineFS<B: TorrentBackend> {
     disk_cache: Option<Arc<disk_cache::DiskCacheManager>>,
     /// When false, torrents are paused once their download completes.
     seeding_enabled: Arc<AtomicBool>,
+    /// librqbit: active speed profile; per-spawn peer timeouts derive from it.
+    #[cfg(all(feature = "librqbit", not(feature = "libtorrent")))]
+    speed_profile: std::sync::Mutex<crate::backend::TorrentSpeedProfile>,
+    /// librqbit: privacy settings that rqbit only honors at session creation
+    /// (persisted to `<download_dir>/.rqbit-privacy.json`).
+    #[cfg(all(feature = "librqbit", not(feature = "libtorrent")))]
+    privacy_config: std::sync::Mutex<crate::backend::TorrentPrivacyConfig>,
+    /// librqbit: info hashes paused by the seeding policy, resumed on re-enable.
+    #[cfg(all(feature = "librqbit", not(feature = "libtorrent")))]
+    seeding_paused: Arc<tokio::sync::RwLock<std::collections::HashSet<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +226,12 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
             priority_generation: Arc::new(AtomicU64::new(0)),
             disk_cache: None,
             seeding_enabled: Arc::new(AtomicBool::new(true)),
+            #[cfg(all(feature = "librqbit", not(feature = "libtorrent")))]
+            speed_profile: std::sync::Mutex::new(Default::default()),
+            #[cfg(all(feature = "librqbit", not(feature = "libtorrent")))]
+            privacy_config: std::sync::Mutex::new(Default::default()),
+            #[cfg(all(feature = "librqbit", not(feature = "libtorrent")))]
+            seeding_paused: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
         };
 
         let engines_clone = engines.clone();
@@ -1444,6 +1462,202 @@ impl BackendEngineFS<LibrqbitBackend> {
             root_dir.join("cache"),
             download_dir,
         ))
+    }
+
+    /// Disk-backed engine: librqbit always writes files straight to disk, so
+    /// this is the same as the normal constructor.
+    pub async fn new_disk_backed(
+        root_dir: std::path::PathBuf,
+        config: crate::backend::BackendConfig,
+        tracker_storage: Option<Arc<dyn crate::trackers::TrackerStorage>>,
+    ) -> Result<Self> {
+        Self::new_with_storage(root_dir, config, tracker_storage).await
+    }
+
+    pub async fn new_with_storage(
+        root_dir: std::path::PathBuf,
+        _config: crate::backend::BackendConfig,
+        _tracker_storage: Option<Arc<dyn crate::trackers::TrackerStorage>>,
+    ) -> Result<Self> {
+        Self::new(
+            root_dir,
+            crate::backend::priorities::EngineCacheConfig::default(),
+        )
+        .await
+    }
+
+    pub async fn update_speed_profile(&self, profile: &crate::backend::TorrentSpeedProfile) {
+        // Byte/sec cap maps 1:1 onto the session-level rate limiter, which
+        // rqbit swaps live (Limits::set_download_bps uses an ArcSwap).
+        // 0 means unlimited in the Stremio settings model.
+        let down_bps = if profile.bt_download_speed_hard_limit > 0.0 {
+            u32::try_from(profile.bt_download_speed_hard_limit as u64)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+        } else {
+            None
+        };
+        self.backend.session.ratelimits.set_download_bps(down_bps);
+        tracing::info!(
+            download_bps = ?down_bps,
+            "librqbit: session download rate limit updated"
+        );
+
+        // Per-peer timeouts ride on AddTorrentOptions.peer_opts, which rqbit
+        // only reads when a torrent is spawned; rqbit has no knob to rewrite
+        // them on live connections. Stash them on the backend so the next
+        // spawn picks them up.
+        {
+            use crate::backend::TorrentBackend as _;
+            self.backend
+                .set_peer_spawn_opts(profile.bt_handshake_timeout, profile.bt_request_timeout);
+        }
+        *self.speed_profile.lock().unwrap() = profile.clone();
+
+        // No rqbit equivalent (yet): soft limit (the limiter is a single
+        // hard cap), max connections and stable-peer thresholds are
+        // swarm-level policies rqbit doesn't expose.
+        tracing::debug!(
+            "librqbit: unmapped speed-profile knobs (soft limit, max connections, min peers for stable) ignored"
+        );
+    }
+
+    pub async fn update_torrent_settings(
+        &self,
+        profile: &crate::backend::TorrentSpeedProfile,
+        privacy: &crate::backend::TorrentPrivacyConfig,
+    ) {
+        self.update_speed_profile(profile).await;
+
+        // DHT / proxy are session-creation options in rqbit — the running
+        // session can't rewrite them. Persist them next to the downloads;
+        // the session is constructed with them on the next server start.
+        *self.privacy_config.lock().unwrap() = privacy.clone();
+        let disable_dht = !privacy.bt_enable_dht;
+        // Extension: map the (limited) proxy settings rqbit supports onto
+        // its single session-level SOCKS proxy URL.
+        let socks_proxy_url = if privacy.bt_proxy_type == crate::backend::TorrentProxyType::Socks5
+            && !privacy.bt_proxy_host.is_empty()
+        {
+            let auth = if privacy.bt_proxy_username.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{}:{}@",
+                    privacy.bt_proxy_username, privacy.bt_proxy_password
+                )
+            };
+            let port = if privacy.bt_proxy_port == 0 {
+                1080
+            } else {
+                privacy.bt_proxy_port
+            };
+            Some(format!(
+                "socks5://{}{}:{}",
+                auth, privacy.bt_proxy_host, port
+            ))
+        } else {
+            None
+        };
+        let payload = crate::backend::librqbit::RqbitSessionPrivacy {
+            disable_dht,
+            socks_proxy_url,
+        };
+        let sidecar = self.download_dir.join(".rqbit-privacy.json");
+        match serde_json::to_vec(&payload) {
+            Ok(bytes) => {
+                if let Err(e) = tokio::fs::write(&sidecar, bytes).await {
+                    tracing::warn!(error = %e, "librqbit: failed to persist privacy settings sidecar");
+                } else {
+                    tracing::info!(
+                        disable_dht = disable_dht,
+                        "librqbit: stored privacy settings (applied on next session start)"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "librqbit: failed to serialize privacy settings sidecar");
+            }
+        }
+
+        // No rqbit equivalent: PEX, LSD, MSE encryption levels, anonymous
+        // mode, per-interface binds and per-connection proxy controls are
+        // libtorrent features rqbit does not implement.
+        tracing::debug!(
+            "librqbit: unmapped privacy knobs (PEX, LSD, encryption mode, anonymous mode, interface binds, proxy peer/tracker split) ignored"
+        );
+    }
+
+    pub fn set_seeding_enabled(&self, enabled: bool) {
+        self.seeding_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(seeding_enabled = enabled, "Seeding policy updated");
+        // Extension: enforce immediately on the live session — with seeding
+        // disabled, pause every torrent without an active engine (i.e. not
+        // being streamed right now); enabling resumes exactly the torrents
+        // this policy paused. The background idle-pause loop handles
+        // torrents that go idle later on.
+        let engines = self.engines.clone();
+        let backend = self.backend.clone();
+        let seeding_paused = self.seeding_paused.clone();
+        tokio::spawn(async move {
+            let session = &backend.session;
+            let mut policy_paused = seeding_paused.write().await;
+            let active: std::collections::HashSet<String> =
+                engines.read().await.keys().cloned().collect();
+            let handles: Vec<(String, Arc<librqbit::ManagedTorrent>)> =
+                session.with_torrents(|ts| {
+                    ts.map(|(_, t)| (t.info_hash().as_string(), t.clone()))
+                        .collect()
+                });
+            for (ih, handle) in handles {
+                let is_active = active.contains(&ih);
+                if !enabled {
+                    if !is_active && !handle.is_paused() && !policy_paused.contains(&ih) {
+                        if let Err(e) = session.pause(&handle).await {
+                            tracing::warn!(error = %e, info_hash = %ih, "librqbit: failed to pause torrent for seeding policy");
+                            continue;
+                        }
+                        policy_paused.insert(ih);
+                    }
+                } else if policy_paused.remove(&ih) {
+                    if let Err(e) = session.unpause(&handle).await {
+                        tracing::warn!(error = %e, info_hash = %ih, "librqbit: failed to resume torrent after seeding re-enabled");
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn seeding_enabled(&self) -> bool {
+        self.seeding_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Bring a torrent to the foreground: unpauses it in librqbit if needed.
+    pub async fn focus_torrent(&self, target_info_hash: &str) {
+        let target = target_info_hash.to_lowercase();
+        let handle = self.backend.session.with_torrents(|torrents| {
+            torrents
+                .map(|(_, torrent)| torrent.clone())
+                .find(|torrent| {
+                    torrent
+                        .info_hash()
+                        .as_string()
+                        .eq_ignore_ascii_case(&target)
+                })
+        });
+        if let Some(handle) = handle {
+            if handle.is_paused() {
+                if let Err(err) = self.backend.session.unpause(&handle).await {
+                    tracing::warn!(
+                        error = %err,
+                        info_hash = target,
+                        "librqbit: failed to unpause focused torrent"
+                    );
+                }
+            }
+        }
     }
 }
 

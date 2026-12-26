@@ -7,12 +7,26 @@ use anyhow::{Context, Result};
 use librqbit::{ManagedTorrent, Session};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
 
 pub struct LibrqbitBackend {
     pub session: Arc<Session>,
+    /// Extension: per-peer timeouts derived from the Stremio speed profile;
+    /// rqbit only reads peer_opts when a torrent is spawned, so the engine
+    /// layer updates this slot and `add_torrent` merges it in.
+    pub peer_opts: Arc<std::sync::Mutex<Option<librqbit::PeerConnectionOptions>>>,
+}
+
+/// Privacy settings that can only take effect when the rqbit session is
+/// constructed (DHT on/off, SOCKS proxy). The engine layer persists this next
+/// to the download dir; `new` applies it at session start.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct RqbitSessionPrivacy {
+    pub disable_dht: bool,
+    pub socks_proxy_url: Option<String>,
 }
 
 impl LibrqbitBackend {
@@ -20,21 +34,61 @@ impl LibrqbitBackend {
         tokio::fs::create_dir_all(&download_dir).await?;
         debug!(path = ?download_dir, "Storing downloads");
 
-        let session_opts = librqbit::SessionOptions {
-            listen_port_range: Some(42000..42010),
-            enable_upnp_port_forwarding: true,
-            persistence: Some(librqbit::SessionPersistenceConfig::Json {
-                folder: Some(download_dir.clone()),
-            }),
-            peer_opts: Some(librqbit::PeerConnectionOptions {
-                connect_timeout: Some(Duration::from_secs(10)),
-                read_write_timeout: Some(Duration::from_secs(30)),
+        // Extension: allow a second instance (dev + prod side by
+        // side) to avoid clashing on the fixed 42000..42010 listen range.
+        let listen_port_range = std::env::var("STREAM_SERVER_LISTEN_PORT_START")
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .map(|start| start..(start + 10))
+            .unwrap_or(42000..42010);
+        // Extension: settings that were stored by a previous run (privacy
+        // config lives in .rqbit-privacy.json next to the downloads).
+        let stored_privacy: Option<RqbitSessionPrivacy> =
+            match tokio::fs::read(download_dir.join(".rqbit-privacy.json")).await {
+                Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+                Err(_) => None,
+            };
+        // Extension: build session opts via a closure so the
+        // DHT-failure fallback below can rebuild them without cloning.
+        let persistence_dir = download_dir.clone();
+        let make_session_opts = move |dht_persistence: bool| {
+            let mut opts = librqbit::SessionOptions {
+                listen_port_range: Some(listen_port_range.clone()),
+                enable_upnp_port_forwarding: true,
+                disable_dht_persistence: !dht_persistence,
+                persistence: Some(librqbit::SessionPersistenceConfig::Json {
+                    folder: Some(persistence_dir.clone()),
+                }),
+                peer_opts: Some(librqbit::PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(10)),
+                    read_write_timeout: Some(Duration::from_secs(30)),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
+            };
+            if let Some(privacy) = &stored_privacy {
+                opts.disable_dht = privacy.disable_dht;
+                opts.socks_proxy_url = privacy.socks_proxy_url.clone();
+            }
+            opts
         };
 
-        let session = Session::new_with_opts(download_dir.clone(), session_opts).await?;
+        // Extension: the persistent-DHT state file is shared by
+        // every rqbit process on the machine (Stremio 2, our dev instance) —
+        // when another instance holds it, session init used to hard-crash the
+        // server. Retry once without DHT persistence instead; DHT itself still
+        // runs, only the cached routing state is skipped.
+        let session = match Session::new_with_opts(download_dir.clone(), make_session_opts(true))
+            .await
+        {
+            Ok(s) => s,
+            Err(dht_err) => {
+                warn!(error = ?dht_err, "session init failed (likely persistent-DHT file held by another instance) — retrying without DHT persistence");
+                Session::new_with_opts(download_dir.clone(), make_session_opts(false))
+                    .await
+                    .context("session init failed with and without DHT persistence")?
+            }
+        };
         // Restore from session
         let mut restored_handles = session.with_torrents(|iter| {
             let mut map = HashMap::new();
@@ -45,6 +99,7 @@ impl LibrqbitBackend {
                     LibrqbitHandle {
                         handle: handle.clone(),
                         info_hash,
+                        session: Some(session.clone()),
                     },
                 );
             }
@@ -73,7 +128,11 @@ impl LibrqbitBackend {
                                         {
                                             restored_handles.insert(
                                                 info_hash.clone(),
-                                                LibrqbitHandle { handle, info_hash },
+                                                LibrqbitHandle {
+                                                    handle,
+                                                    info_hash,
+                                                    session: Some(session.clone()),
+                                                },
                                             );
                                         }
                                     }
@@ -86,13 +145,21 @@ impl LibrqbitBackend {
             }
         }
 
-        Ok((Self { session }, restored_handles))
+        Ok((
+            Self {
+                session,
+                peer_opts: Arc::new(std::sync::Mutex::new(None)),
+            },
+            restored_handles,
+        ))
     }
 }
 
 pub struct LibrqbitHandle {
     pub handle: Arc<ManagedTorrent>,
     pub info_hash: String,
+    /// Session that owns this torrent -- needed for explicit pause/resume.
+    pub session: Option<Arc<Session>>,
 }
 
 #[async_trait::async_trait]
@@ -110,6 +177,19 @@ impl TorrentBackend for LibrqbitBackend {
                 librqbit::AddTorrent::from_bytes(bytes::Bytes::from(bytes))
             }
         };
+        // Extension: per-peer timeouts from the Stremio speed profile
+        // (handshake/request timeouts), if one is set. Read the slot before
+        // awaiting so no MutexGuard crosses an await point.
+        let spawn_peer_opts =
+            self.peer_opts
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|o| librqbit::PeerConnectionOptions {
+                    connect_timeout: o.connect_timeout,
+                    read_write_timeout: o.read_write_timeout,
+                    ..Default::default()
+                });
         let response = self
             .session
             .add_torrent(
@@ -117,6 +197,7 @@ impl TorrentBackend for LibrqbitBackend {
                 Some(librqbit::AddTorrentOptions {
                     overwrite: true,
                     trackers: Some(trackers),
+                    peer_opts: spawn_peer_opts,
                     ..Default::default()
                 }),
             )
@@ -132,19 +213,54 @@ impl TorrentBackend for LibrqbitBackend {
         Ok(LibrqbitHandle {
             handle,
             info_hash: "".to_string(), // Will be updated by Engine
+            session: Some(self.session.clone()),
         })
     }
 
-    async fn get_torrent(&self, _info_hash: &str) -> Option<Self::Handle> {
-        None
+    async fn get_torrent(&self, info_hash: &str) -> Option<Self::Handle> {
+        self.session.with_torrents(|torrents| {
+            torrents
+                .map(|(_, torrent)| torrent.clone())
+                .find(|torrent| {
+                    torrent
+                        .info_hash()
+                        .as_string()
+                        .eq_ignore_ascii_case(info_hash)
+                })
+                .map(|handle| LibrqbitHandle {
+                    session: Some(self.session.clone()),
+                    handle,
+                    info_hash: info_hash.to_lowercase(),
+                })
+        })
     }
 
-    async fn remove_torrent(&self, _info_hash: &str, _delete_files: bool) -> Result<()> {
-        Ok(())
+    /// Extension: delete_files passthrough (see Backend trait).
+    fn set_peer_spawn_opts(&self, connect_timeout_ms: u64, read_write_timeout_ms: u64) {
+        // rqbit only reads peer_opts when a torrent is spawned; stash the
+        // timeouts so every future `add_torrent` picks them up.
+        *self.peer_opts.lock().unwrap() = Some(librqbit::PeerConnectionOptions {
+            connect_timeout: Some(Duration::from_millis(connect_timeout_ms)),
+            read_write_timeout: Some(Duration::from_millis(read_write_timeout_ms)),
+            ..Default::default()
+        });
+    }
+
+    async fn remove_torrent(&self, info_hash: &str, delete_files: bool) -> Result<()> {
+        let id = librqbit_core::Id20::from_str(info_hash)
+            .with_context(|| format!("Invalid info hash for removal: {info_hash}"))?;
+        self.session
+            .delete(librqbit::api::TorrentIdOrHash::Hash(id), delete_files)
+            .await
+            .with_context(|| format!("librqbit: failed to remove torrent {info_hash}"))
     }
 
     async fn list_torrents(&self) -> Vec<String> {
-        Vec::new()
+        self.session.with_torrents(|torrents| {
+            torrents
+                .map(|(_, torrent)| torrent.info_hash().as_string())
+                .collect()
+        })
     }
 
     async fn memory_diagnostics(&self) -> BackendMemoryDiagnostics {
@@ -191,17 +307,28 @@ impl TorrentHandle for LibrqbitHandle {
         let mut files = Vec::new();
         let mut total_size = 0u64;
         let mut offset = 0u64;
+        // Per-file have-bytes straight from librqbit's chunk tracker (the
+        // vendored librqbit patch makes `with_chunk_tracker` public).
+        let have_bytes: Vec<u64> = self
+            .handle
+            .with_chunk_tracker(|ct| ct.per_file_have_bytes().to_vec())
+            .unwrap_or_default();
         if let Some(m) = self.handle.metadata.load_full() {
             if let Ok(iter) = m.info.iter_file_details() {
-                for f in iter {
+                for (file_id, f) in iter.enumerate() {
                     let filename = f.filename.to_string().unwrap_or_default();
+                    let have = have_bytes.get(file_id).copied().unwrap_or(0).min(f.len);
                     files.push(StatsFile {
                         name: filename.clone(),
                         path: filename,
                         length: f.len,
                         offset,
-                        downloaded: 0, // TODO: Implement per-file progress for librqbit if needed
-                        progress: 0.0,
+                        downloaded: have,
+                        progress: if f.len > 0 {
+                            (have as f64 / f.len as f64).min(1.0)
+                        } else {
+                            0.0
+                        },
                     });
                     total_size += f.len;
                     offset += f.len;
@@ -254,7 +381,7 @@ impl TorrentHandle for LibrqbitHandle {
                 0.0
             },
             swarm_connections: peers,
-            swarm_paused: false,
+            swarm_paused: self.handle.is_paused(),
             swarm_size: peers,
             is_finished: total_size > 0 && downloaded >= total_size,
             has_metadata: total_size > 0,
@@ -263,6 +390,28 @@ impl TorrentHandle for LibrqbitHandle {
 
     async fn add_trackers(&self, _trackers: Vec<String>) -> Result<()> {
         Ok(())
+    }
+
+    async fn pause_torrent(&self) -> Result<()> {
+        if let Some(session) = &self.session {
+            session
+                .pause(&self.handle)
+                .await
+                .context("Failed to pause torrent")
+        } else {
+            anyhow::bail!("No session attached to handle")
+        }
+    }
+
+    async fn resume_torrent(&self) -> Result<()> {
+        if let Some(session) = &self.session {
+            session
+                .unpause(&self.handle)
+                .await
+                .context("Failed to resume torrent")
+        } else {
+            anyhow::bail!("No session attached to handle")
+        }
     }
 
     async fn get_file_reader(
@@ -339,6 +488,7 @@ impl Clone for LibrqbitHandle {
         Self {
             handle: self.handle.clone(),
             info_hash: self.info_hash.clone(),
+            session: self.session.clone(),
         }
     }
 }

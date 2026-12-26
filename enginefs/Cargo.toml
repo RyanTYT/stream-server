@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 librqbit = { version = "8.1.1", optional = true }
+librqbit-core = { version = "5", optional = true }
 libtorrent-sys = { path = "../bindings/libtorrent-sys", optional = true }
 tokio = { version = "1.42.0", features = [
     "rt-multi-thread",
@@ -37,5 +38,5 @@ parking_lot = "0.12.5"
 
 [features]
 default = ["libtorrent"]
-librqbit = ["dep:librqbit"]
+librqbit = ["dep:librqbit", "dep:librqbit-core"]
 libtorrent = ["dep:libtorrent-sys"]
