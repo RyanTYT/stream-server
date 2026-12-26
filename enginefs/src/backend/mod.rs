@@ -33,7 +33,11 @@ pub trait TorrentBackend: Send + Sync {
     ) -> Result<Self::Handle>;
 
     async fn get_torrent(&self, info_hash: &str) -> Option<Self::Handle>;
-    async fn remove_torrent(&self, info_hash: &str) -> Result<()>;
+    /// Extension: `delete_files` also removes the torrent's
+    /// downloaded files from disk (libtorrent `delete_files` / rqbit
+    /// `delete(true)`). Default callers pass `false` to preserve Stremio's
+    /// remove-keeps-files behaviour.
+    async fn remove_torrent(&self, info_hash: &str, delete_files: bool) -> Result<()>;
     async fn list_torrents(&self) -> Vec<String>;
     async fn memory_diagnostics(&self) -> BackendMemoryDiagnostics;
     fn set_seeding_enabled(&self, _enabled: bool) {}

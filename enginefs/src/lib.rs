@@ -446,7 +446,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
 
                     // Actually stop the torrents in the backend session
                     for hash in to_remove {
-                        if let Err(e) = backend_clone.remove_torrent(&hash).await {
+                        if let Err(e) = backend_clone.remove_torrent(&hash, false).await {
                             tracing::warn!(
                                 info_hash = %hash,
                                 error = %e,
@@ -588,6 +588,22 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
     pub async fn remove_engine(&self, info_hash: &str) {
         let mut engines = self.engines.write().await;
         engines.remove(&info_hash.to_lowercase());
+    }
+
+    /// Extension: remove the engine AND stop the torrent in the
+    /// backend session, optionally deleting its downloaded files. The plain
+    /// `remove_engine` only drops the in-memory map entry (Stremio default).
+    pub async fn remove_engine_with_files(&self, info_hash: &str, delete_files: bool) {
+        let hash = info_hash.to_lowercase();
+        let engine = self.engines.write().await.remove(&hash);
+        if let Err(e) = self.backend.remove_torrent(&hash, delete_files).await {
+            tracing::warn!(
+                info_hash = %hash,
+                error = %e,
+                delete_files,
+                "Failed to remove torrent from backend session"
+            );
+        }
     }
 
     pub async fn get_all_statistics(&self) -> HashMap<String, crate::backend::EngineStats> {
@@ -1418,7 +1434,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
 impl BackendEngineFS<LibrqbitBackend> {
     pub async fn new(
         root_dir: std::path::PathBuf,
-        _cache_config: EngineCacheConfig,
+        _cache_config: crate::backend::priorities::EngineCacheConfig,
     ) -> Result<Self> {
         let download_dir = root_dir.join("rqbit-downloads");
         let (backend, restored) = LibrqbitBackend::new(download_dir.clone()).await?;
@@ -1625,7 +1641,7 @@ mod tests {
             (info_hash == self.handle.info_hash).then(|| self.handle.clone())
         }
 
-        async fn remove_torrent(&self, _info_hash: &str) -> Result<()> {
+        async fn remove_torrent(&self, _info_hash: &str, _delete_files: bool) -> Result<()> {
             Ok(())
         }
 

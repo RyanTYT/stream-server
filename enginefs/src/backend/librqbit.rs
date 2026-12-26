@@ -139,7 +139,7 @@ impl TorrentBackend for LibrqbitBackend {
         None
     }
 
-    async fn remove_torrent(&self, _info_hash: &str) -> Result<()> {
+    async fn remove_torrent(&self, _info_hash: &str, _delete_files: bool) -> Result<()> {
         Ok(())
     }
 

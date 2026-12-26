@@ -66,22 +66,38 @@ pub async fn list_engines(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!(engines))
 }
 
+/// Extension: `?files=true` also stops the torrent in the
+/// backend session and deletes its downloaded files. Without the param this
+/// keeps Stremio's default remove-keeps-files behaviour.
+#[derive(serde::Deserialize)]
+pub struct RemoveQuery {
+    pub files: Option<bool>,
+}
+
 pub async fn remove_engine(
     State(state): State<AppState>,
     axum::extract::Path(info_hash): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<RemoveQuery>,
 ) -> impl IntoResponse {
     state
         .stream_engine()
-        .remove_engine(&info_hash.to_lowercase())
+        .remove_engine_with_files(&info_hash.to_lowercase(), q.files.unwrap_or(false))
         .await;
     Json(json!({}))
 }
 
-pub async fn remove_all_engines(State(state): State<AppState>) -> impl IntoResponse {
+/// Extension: `?files=true` also deletes every engine's files
+/// (Stremio's default removeAll keeps them on disk).
+pub async fn remove_all_engines(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<RemoveQuery>,
+) -> impl IntoResponse {
     let engine_fs = state.stream_engine();
     let engines = engine_fs.list_engines().await;
     for ih in engines {
-        engine_fs.remove_engine(&ih).await;
+        engine_fs
+            .remove_engine_with_files(&ih, q.files.unwrap_or(false))
+            .await;
     }
     Json(json!({}))
 }

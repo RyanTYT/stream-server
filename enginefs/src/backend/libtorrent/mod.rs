@@ -738,14 +738,15 @@ impl TorrentBackend for LibtorrentBackend {
         }
     }
 
-    async fn remove_torrent(&self, info_hash: &str) -> Result<()> {
+    /// Extension: delete_files passthrough (see Backend trait).
+    async fn remove_torrent(&self, info_hash: &str, delete_files: bool) -> Result<()> {
         {
             let mut session = self.session.write().await;
             let handle = session
                 .find_torrent(info_hash)
                 .map_err(|e| anyhow!("Torrent not found: {}", e))?;
             session
-                .remove_torrent(&handle, false)
+                .remove_torrent(&handle, delete_files)
                 .map_err(|e| anyhow!("Failed to remove torrent: {}", e))?;
         }
         self.playback.remove_torrent(info_hash).await;
