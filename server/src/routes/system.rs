@@ -72,6 +72,105 @@ pub async fn heartbeat() -> impl IntoResponse {
     Json(json!({ "success": true }))
 }
 
+/// BetterStremio extension: trailer host page.
+///
+/// YouTube added error 153 (2025-07-09): embedded players must identify
+/// themselves via a trusted http(s) Referer/origin. The Tauri webview's page
+/// origin is `tauri://localhost`, a custom scheme WKWebView never sends a
+/// Referer for, so a YT iframe created directly by the app always fails with
+/// 153. This route serves a tiny wrapper document over plain
+/// `http://127.0.0.1:{port}` — a real http origin YouTube accepts — which
+/// hosts the IFrame API player and bridges commands/state to the app over
+/// postMessage. The app embeds this page in a nested iframe instead of
+/// talking to YouTube directly.
+pub async fn trailer_host() -> impl IntoResponse {
+    axum::response::Html(TRAILER_HOST_HTML)
+}
+
+const TRAILER_HOST_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>trailer host</title></head>
+<body style="margin:0;background:#000;overflow:hidden">
+<div id="host" style="width:100%;height:100vh"></div>
+<script>
+(function () {
+  function toParent(msg) { try { window.parent.postMessage(msg, '*') } catch (e) {} }
+  var q = new URLSearchParams(location.search);
+  var vid = q.get('v') || '';
+  if (!vid) { toParent({ t: 'event', ev: 'error', val: 'no video id' }); return }
+
+  function send(ev, val) { toParent({ t: 'event', ev: ev, val: val }) }
+
+  var player = null;
+  var pending = [];
+
+  window.addEventListener('message', function (e) {
+    var d = e.data; if (!d || d.t !== 'cmd') return;
+    if (!player) { pending.push(d); return }
+    try {
+      switch (d.cmd) {
+        case 'play': player.playVideo(); break;
+        case 'pause': player.pauseVideo(); break;
+        case 'seek': player.seekTo(Number(d.val) || 0, true); break;
+        case 'setVolume': player.setVolume(Math.max(0, Math.min(100, Number(d.val) || 0))); break;
+        case 'mute': player.mute(); break;
+        case 'unmute': player.unMute(); break;
+        case 'togglePlay': player.getPlayerState() === 1 ? player.pauseVideo() : player.playVideo(); break;
+      }
+    } catch (err) { send('error', 'cmd ' + d.cmd + ' failed: ' + err) }
+  });
+
+  function flushPending() {
+    pending.forEach(function (d) { window.dispatchEvent(new MessageEvent('message', { data: d })) });
+    pending = [];
+  }
+
+  // Periodic status report, mirrors the app's old 250ms poll loop.
+  setInterval(function () {
+    if (!player) return;
+    try {
+      var p = player.getPlayerState();
+      send('status', {
+        state: p,
+        time: player.getCurrentTime() || 0,
+        duration: player.getDuration() || 0,
+        buffered: (player.getVideoLoadedFraction() || 0) * (player.getDuration() || 0),
+        muted: !!player.isMuted(),
+        volume: typeof player.getVolume === 'function' ? (player.getVolume() || 0) : 0,
+      });
+    } catch (e) { /* not ready yet */ }
+  }, 250);
+
+  var tag = document.createElement('script');
+  tag.src = 'https://www.youtube.com/iframe_api';
+  document.head.appendChild(tag);
+  window.onYouTubeIframeAPIReady = function () {
+    // origin = this document's own origin: matches the postMessage peer
+    // (the wrapper) and gives YouTube a valid-looking http origin, while
+    // the Referer YouTube checks comes from this page's URL.
+    new YT.Player('host', {
+      videoId: vid,
+      width: '100%', height: '100%',
+      playerVars: {
+        autoplay: 1, controls: 0, disablekb: 1, modestbranding: 1, rel: 0,
+        playsinline: 1, vq: 'hd1080', origin: location.origin,
+      },
+      events: {
+        onReady: function (e) {
+          send('ready', e.target.getDuration() || 0);
+          flushPending();
+          e.target.playVideo();
+        },
+        onStateChange: function (e) { send('state', e.data) },
+        onError: function (e) { send('error', e.data) },
+      },
+    });
+  };
+})();
+</script>
+</body>
+</html>"#;
+
 /// Extension: identity probe. Official Stremio server.js has no
 /// /identity route, so the Tauri shell and the frontend use this to tell a
 /// live instance of this server apart from a foreign listener (e.g. the
