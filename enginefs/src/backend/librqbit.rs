@@ -405,6 +405,15 @@ impl TorrentHandle for LibrqbitHandle {
 
     async fn resume_torrent(&self) -> Result<()> {
         if let Some(session) = &self.session {
+            // BetterStremio fix: callers resume the torrent before every stream
+            // request. If it's already live there is nothing to do; calling
+            // unpause/start anyway only produced "torrent is already live" errors.
+            if self
+                .handle
+                .with_state(|s| matches!(s, librqbit::ManagedTorrentState::Live(_)))
+            {
+                return Ok(());
+            }
             session
                 .unpause(&self.handle)
                 .await

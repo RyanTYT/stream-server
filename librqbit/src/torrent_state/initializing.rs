@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Instant,
@@ -33,6 +33,8 @@ pub struct TorrentStateInitializing {
     pub(crate) only_files: Option<Vec<usize>>,
     pub(crate) checked_bytes: AtomicU64,
     previously_errored: bool,
+    /// BetterStremio fix: only one check task may run per Initializing state.
+    pub(crate) init_task_started: AtomicBool,
 }
 
 fn compute_selected_pieces(
@@ -68,6 +70,7 @@ impl TorrentStateInitializing {
             files,
             checked_bytes: AtomicU64::new(0),
             previously_errored,
+            init_task_started: AtomicBool::new(false),
         }
     }
 

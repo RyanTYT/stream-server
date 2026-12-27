@@ -322,6 +322,14 @@ impl ManagedTorrent {
                     bail!("torrent is already live");
                 }
                 ManagedTorrentState::Initializing(init) => {
+                    // BetterStremio fix: start()/unpause() is called on every stream
+                    // request, including while the torrent is still initializing.
+                    // Only one check task may run per Initializing state: concurrent
+                    // checks race on the storage (files.take()) and a failing
+                    // duplicate used to clobber a Live/Paused torrent into Error.
+                    if init.init_task_started.swap(true, Ordering::SeqCst) {
+                        return Ok(());
+                    }
                     let init = init.clone();
                     let t = t.clone();
                     let span = t.shared().span.clone();
@@ -341,10 +349,13 @@ impl ManagedTorrent {
                             match init.check().await {
                                 Ok(paused) => {
                                     let mut g = t.locked.write();
-                                    if let ManagedTorrentState::Initializing(_) = &g.state {
-                                    } else {
-                                        debug!("no need to start torrent anymore, as it switched state from initilizing");
-                                        return Ok(());
+                                    match &g.state {
+                                        ManagedTorrentState::Initializing(cur)
+                                            if Arc::ptr_eq(cur, &init) => {}
+                                        _ => {
+                                            debug!("no need to start torrent anymore, as it switched state from initializing");
+                                            return Ok(());
+                                        }
                                     }
 
                                     g.state = ManagedTorrentState::Paused(paused);
@@ -353,7 +364,19 @@ impl ManagedTorrent {
                                 }
                                 Err(err) => {
                                     let result = anyhow::anyhow!("{:?}", err);
-                                    t.locked.write().state = ManagedTorrentState::Error(err);
+                                    {
+                                        let mut g = t.locked.write();
+                                        match &g.state {
+                                            ManagedTorrentState::Initializing(cur)
+                                                if Arc::ptr_eq(cur, &init) => {
+                                                g.state = ManagedTorrentState::Error(err);
+                                            }
+                                            _ => {
+                                                warn!("torrent initialization failed after the state changed, ignoring: {err:#}");
+                                                return Ok(());
+                                            }
+                                        }
+                                    }
                                     t.state_change_notify.notify_waiters();
                                     Err(result)
                                 }
@@ -379,7 +402,10 @@ impl ManagedTorrent {
                     Ok(())
                 }
                 ManagedTorrentState::Error(_) => {
-                    let metadata = t.metadata.load_full().expect("TODO");
+                    let metadata = t
+                        .metadata
+                        .load_full()
+                        .context("torrent metadata is not resolved")?;
                     let initializing = Arc::new(TorrentStateInitializing::new(
                         t.shared.clone(),
                         metadata.clone(),
