@@ -148,7 +148,7 @@ const TRAILER_HOST_HTML: &str = r#"<!doctype html>
     // origin = this document's own origin: matches the postMessage peer
     // (the wrapper) and gives YouTube a valid-looking http origin, while
     // the Referer YouTube checks comes from this page's URL.
-    new YT.Player('host', {
+    player = new YT.Player('host', {
       videoId: vid,
       width: '100%', height: '100%',
       playerVars: {
