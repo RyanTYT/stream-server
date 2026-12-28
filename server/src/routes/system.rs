@@ -112,6 +112,8 @@ const TRAILER_HOST_HTML: &str = r#"<!doctype html>
         case 'play': player.playVideo(); break;
         case 'pause': player.pauseVideo(); break;
         case 'seek': player.seekTo(Number(d.val) || 0, true); break;
+        // BetterStremio extension: playback-speed bridge for the custom player.
+        case 'setPlaybackRate': player.setPlaybackRate(Math.max(0.25, Math.min(3, Number(d.val) || 1))); break;
         case 'setVolume': player.setVolume(Math.max(0, Math.min(100, Number(d.val) || 0))); break;
         case 'mute': player.mute(); break;
         case 'unmute': player.unMute(); break;
