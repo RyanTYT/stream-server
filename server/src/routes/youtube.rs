@@ -9,13 +9,17 @@ use crate::state::AppState;
 use crate::ytdlp;
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Redirect},
+    http::{StatusCode, header},
+    response::{IntoResponse, Redirect, Response},
     routing::get,
 };
 use once_cell::sync::Lazy;
 use serde::Deserialize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
@@ -35,7 +39,229 @@ static CACHE: Lazy<dashmap::DashMap<String, (Instant, ResolvedStream)>> =
     Lazy::new(dashmap::DashMap::new);
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/{id}", get(youtube_handler))
+    Router::new()
+        .route("/{id}", get(youtube_handler))
+        // BetterStremio extension: join the adaptive video-only + audio-only
+        // tracks with ffmpeg into an HLS stream. WKWebView cannot play two
+        // media elements in lockstep, and its AVFoundation media stack rejects
+        // chunked (unknown-length) fragmented MP4 over HTTP — HLS is the one
+        // native format that streams without a known Content-Length.
+        // Playlist lives under /mux/ so its relative segment URIs resolve to
+        // /{id}/mux/seg_*.ts (the segment route below).
+        .route("/{id}/mux/index.m3u8", get(youtube_mux_playlist_handler))
+        .route("/{id}/mux/{file}", get(youtube_mux_segment_handler))
+}
+
+const MUX_JOB_IDLE: Duration = Duration::from_secs(180);
+const MUX_PLAYLIST_WAIT: Duration = Duration::from_secs(20);
+
+struct MuxJob {
+    dir: PathBuf,
+    last_access: AtomicU64,
+    child: StdMutex<Option<tokio::process::Child>>,
+}
+
+impl MuxJob {
+    fn touch(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.last_access.store(now, Ordering::Relaxed);
+    }
+}
+
+impl Drop for MuxJob {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.start_kill();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+static MUX_JOBS: Lazy<dashmap::DashMap<String, Arc<MuxJob>>> = Lazy::new(dashmap::DashMap::new);
+static MUX_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+
+fn sweep_mux_jobs() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stale: Vec<String> = MUX_JOBS
+        .iter()
+        .filter(|entry| now.saturating_sub(entry.value().last_access.load(Ordering::Relaxed)) > MUX_JOB_IDLE.as_secs())
+        .map(|entry| entry.key().clone())
+        .collect();
+    for key in stale {
+        MUX_JOBS.remove(&key);
+    }
+}
+
+async fn ensure_mux_job(state: &AppState, video_id: &str) -> Result<Arc<MuxJob>, ResolveError> {
+    sweep_mux_jobs();
+    if let Some(job) = MUX_JOBS.get(video_id) {
+        job.touch();
+        return Ok(job.clone());
+    }
+    let _guard = MUX_LOCK.lock().await;
+    if let Some(job) = MUX_JOBS.get(video_id) {
+        job.touch();
+        return Ok(job.clone());
+    }
+    let tracks = resolve_adaptive(state, video_id).await?;
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("betterstremio-yt-mux-{video_id}-{nonce}"));
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        warn!(%error, video_id, "could not create YouTube mux temp dir");
+        ResolveError::Unavailable(format!("could not create mux temp dir: {error}"))
+    })?;
+    let playlist = dir.join("index.m3u8");
+    let segment_pattern = dir.join("seg_%05d.ts");
+    let segment_arg = segment_pattern.to_string_lossy().into_owned();
+    let playlist_arg = playlist.to_string_lossy().into_owned();
+
+    let mut child = match tokio::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            &tracks.video.url,
+            "-i",
+            &tracks.audio.url,
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c",
+            "copy",
+            "-f",
+            "hls",
+            "-hls_time",
+            "2",
+            "-hls_list_size",
+            "0",
+            "-hls_playlist_type",
+            "event",
+            "-hls_segment_filename",
+            &segment_arg,
+            &playlist_arg,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            warn!(%error, video_id, "could not spawn ffmpeg for YouTube mux");
+            return Err(ResolveError::Unavailable(format!(
+                "Failed to spawn ffmpeg: {error}"
+            )));
+        }
+    };
+
+    if let Some(stderr) = child.stderr.take() {
+        let video_id = video_id.to_owned();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut reader = stderr;
+            let mut buf = String::new();
+            let _ = reader.read_to_string(&mut buf).await;
+            let detail = buf.trim();
+            if !detail.is_empty() {
+                warn!(video_id, detail, "ffmpeg YouTube mux failed");
+            }
+        });
+    }
+
+    let job = Arc::new(MuxJob {
+        dir,
+        last_access: AtomicU64::new(0),
+        child: StdMutex::new(Some(child)),
+    });
+    job.touch();
+    MUX_JOBS.insert(video_id.to_owned(), Arc::clone(&job));
+    Ok(job)
+}
+
+pub async fn youtube_mux_playlist_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let video_id = id.strip_suffix(".m3u8").unwrap_or(&id);
+    if !is_video_id(video_id) {
+        return (StatusCode::BAD_REQUEST, "Invalid YouTube ID").into_response();
+    }
+    let job = match ensure_mux_job(&state, video_id).await {
+        Ok(job) => job,
+        Err(error) => return error.into_response(),
+    };
+    job.touch();
+    let playlist = job.dir.join("index.m3u8");
+    let deadline = Instant::now() + MUX_PLAYLIST_WAIT;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&playlist)
+            && text.contains("#EXTINF")
+            && text.contains("seg_")
+        {
+            return Response::builder()
+                .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::from(text))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        if Instant::now() >= deadline {
+            return (StatusCode::GATEWAY_TIMEOUT, "YouTube mux did not start in time")
+                .into_response();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+pub async fn youtube_mux_segment_handler(
+    Path((id, file)): Path<(String, String)>,
+) -> Response {
+    if !is_video_id(&id) {
+        return (StatusCode::BAD_REQUEST, "Invalid YouTube ID").into_response();
+    }
+    let safe = file.starts_with("seg_")
+        && file.ends_with(".ts")
+        && file
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
+    if !safe {
+        return (StatusCode::BAD_REQUEST, "Invalid segment").into_response();
+    }
+    let Some(job) = MUX_JOBS.get(&id).map(|entry| entry.clone()) else {
+        return (StatusCode::NOT_FOUND, "No active mux for this video").into_response();
+    };
+    job.touch();
+    let path = job.dir.join(&file);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            return Response::builder()
+                .header(header::CONTENT_TYPE, "video/mp2t")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        if Instant::now() >= deadline {
+            return (StatusCode::NOT_FOUND, "Segment not found").into_response();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 pub async fn youtube_handler(
@@ -119,6 +345,119 @@ async fn resolve(state: &AppState, video_id: &str) -> Result<ResolvedStream, Res
 
     CACHE.insert(video_id.to_owned(), (Instant::now(), stream.clone()));
     Ok(stream)
+}
+
+// ── BetterStremio extension: adaptive track resolution for server-side mux ──
+
+static ADAPTIVE_CACHE: Lazy<dashmap::DashMap<String, (Instant, AdaptiveTracks)>> =
+    Lazy::new(dashmap::DashMap::new);
+
+#[derive(Clone)]
+struct AdaptiveTracks {
+    video: AdaptiveTrack,
+    audio: AdaptiveTrack,
+}
+
+#[derive(Clone)]
+struct AdaptiveTrack {
+    url: String,
+}
+
+async fn resolve_adaptive(state: &AppState, video_id: &str) -> Result<AdaptiveTracks, ResolveError> {
+    if let Some(entry) = ADAPTIVE_CACHE.get(video_id)
+        && entry.0.elapsed() < CACHE_TTL
+    {
+        return Ok(entry.1.clone());
+    }
+
+    let binary = ytdlp::resolve(&state.config_dir).await.map_err(|error| {
+        warn!(%error, "yt-dlp is unavailable");
+        ResolveError::Unavailable(error.to_string())
+    })?;
+
+    let output = ytdlp::command(&binary)
+        .args([
+            "--quiet",
+            "--no-warnings",
+            "--no-playlist",
+            "--dump-single-json",
+            &format!("https://www.youtube.com/watch?v={video_id}"),
+        ])
+        .output()
+        .await
+        .map_err(|error| {
+            warn!(%error, path = %binary.display(), "could not run yt-dlp");
+            ResolveError::Unavailable(format!("could not run yt-dlp: {error}"))
+        })?;
+
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        warn!(video_id, detail, "yt-dlp could not resolve the video");
+        return Err(ResolveError::Extraction(detail));
+    }
+
+    let info: YtDlpFullInfo = serde_json::from_slice(&output.stdout).map_err(|error| {
+        warn!(%error, video_id, "could not parse yt-dlp output");
+        ResolveError::Extraction(format!("could not parse yt-dlp output: {error}"))
+    })?;
+    let formats = info.formats.unwrap_or_default();
+
+    let video = formats
+        .iter()
+        .filter(|f| f.url.is_some())
+        .filter(|f| is_present(f.vcodec.as_deref()) && !is_present(f.acodec.as_deref()))
+        .filter(|f| f.vcodec.as_deref().is_some_and(|v| v.starts_with("avc1")))
+        .filter(|f| f.ext.as_deref() == Some("mp4"))
+        .filter(|f| f.height.unwrap_or(0) <= 1080)
+        .max_by_key(|f| (f.height.unwrap_or(0), f.tbr.unwrap_or(0.0) as u64))
+        .ok_or_else(|| {
+            warn!(video_id, "no H.264 adaptive video track is available");
+            ResolveError::NoFormat
+        })?;
+
+    let audio = formats
+        .iter()
+        .filter(|f| f.url.is_some())
+        .filter(|f| !is_present(f.vcodec.as_deref()) && is_present(f.acodec.as_deref()))
+        .filter(|f| f.acodec.as_deref().is_some_and(|a| a.starts_with("mp4a")))
+        .filter(|f| f.ext.as_deref() == Some("m4a"))
+        .max_by(|a, b| {
+            a.abr
+                .unwrap_or(0.0)
+                .partial_cmp(&b.abr.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .ok_or_else(|| {
+            warn!(video_id, "no AAC adaptive audio track is available");
+            ResolveError::NoFormat
+        })?;
+
+    let tracks = AdaptiveTracks {
+        video: AdaptiveTrack {
+            url: video.url.clone().unwrap_or_default(),
+        },
+        audio: AdaptiveTrack {
+            url: audio.url.clone().unwrap_or_default(),
+        },
+    };
+    ADAPTIVE_CACHE.insert(video_id.to_owned(), (Instant::now(), tracks.clone()));
+    Ok(tracks)
+}
+
+#[derive(Deserialize)]
+struct YtDlpFullInfo {
+    formats: Option<Vec<YtFormat>>,
+}
+
+#[derive(Deserialize)]
+struct YtFormat {
+    url: Option<String>,
+    ext: Option<String>,
+    height: Option<u32>,
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    tbr: Option<f64>,
+    abr: Option<f64>,
 }
 
 enum ResolveError {
