@@ -226,7 +226,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
             active_multifile_files: Arc::new(RwLock::new(HashMap::new())),
             priority_generation: Arc::new(AtomicU64::new(0)),
             disk_cache: None,
-            seeding_enabled: Arc::new(AtomicBool::new(true)),
+            seeding_enabled: Arc::new(AtomicBool::new(false)),
             #[cfg(all(feature = "librqbit", not(feature = "libtorrent")))]
             speed_profile: std::sync::Mutex::new(Default::default()),
             #[cfg(all(feature = "librqbit", not(feature = "libtorrent")))]

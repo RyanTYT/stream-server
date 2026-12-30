@@ -480,7 +480,7 @@ impl LibtorrentPlaybackCoordinator {
             alerts,
             entries: Mutex::new(HashMap::new()),
             command_tx,
-            seeding_enabled: AtomicBool::new(true),
+            seeding_enabled: AtomicBool::new(false),
             storage_mode,
             config,
         });

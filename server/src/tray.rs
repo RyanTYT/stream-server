@@ -41,7 +41,7 @@ pub struct TrayStats {
 impl TrayStats {
     pub fn new() -> Self {
         Self {
-            seeding_enabled: AtomicBool::new(true),
+            seeding_enabled: AtomicBool::new(false),
             ..Default::default()
         }
     }
@@ -195,7 +195,7 @@ pub fn create_system_tray(event_loop: &EventLoop<UserEvent>) -> anyhow::Result<T
     let settings_item = MenuItem::new("Open settings", true, None);
     let logs_item = MenuItem::new("Open Logs Folder", true, None);
     let restart_item = MenuItem::new("Restart Server", true, None);
-    let seeding_item = CheckMenuItem::new("Seed After Download", true, true, None);
+    let seeding_item = CheckMenuItem::new("Seed After Download", false, true, None);
 
     // --- Update section ---
     let update_item = MenuItem::new("Update: unknown", false, None);

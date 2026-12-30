@@ -306,9 +306,9 @@ pub struct ServerSettings {
     #[serde(rename = "trackersSourceUrl", default = "default_trackers_url")]
     pub trackers_source_url: String,
 
-    /// When true (default), torrents continue seeding after download
-    /// completes, improving swarm health and download speeds from reciprocal
-    /// peers.  When false, torrents are paused once their download finishes.
+    /// When true, torrents continue seeding after download completes.
+    /// Defaults to false in BetterStremio: paused when finished unless the
+    /// user explicitly opts into seeding.
     #[serde(rename = "seedingEnabled", default = "default_seeding_enabled")]
     pub seeding_enabled: bool,
 }
@@ -318,7 +318,7 @@ pub fn default_trackers_url() -> String {
 }
 
 pub fn default_seeding_enabled() -> bool {
-    true
+    false
 }
 
 pub fn default_auto_update_enabled() -> bool {
