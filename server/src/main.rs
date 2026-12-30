@@ -244,10 +244,26 @@ mod app {
     /// `http://127.0.0.1:11470`, and HLS playlists embed that URL for segments;
     /// without this fix every segment 404s on the official Stremio server.
     fn apply_port_override(cfg: &mut stream_server::ServerConfig) {
+        // BetterStremio extension: remote-server deployments can bind all
+        // interfaces (`STREAM_SERVER_HOST=0.0.0.0`) and advertise a LAN/tunnel
+        // URL (`STREAM_SERVER_PUBLIC_URL=https://...`) so HLS segment URLs in
+        // playlists point at an address clients can actually reach.
+        let host = std::env::var("STREAM_SERVER_HOST")
+            .ok()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
         if let Ok(port) = std::env::var("STREAM_SERVER_PORT") {
             if let Ok(port) = port.parse::<u16>() {
-                cfg.http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                cfg.public_base_url = Some(format!("http://127.0.0.1:{port}"));
+                let ip: std::net::IpAddr = host.parse().unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
+                cfg.http_addr = std::net::SocketAddr::new(ip, port);
+                cfg.public_base_url = Some(format!("http://{host}:{port}"));
+            }
+        }
+        if let Ok(public_url) = std::env::var("STREAM_SERVER_PUBLIC_URL") {
+            let public_url = public_url.trim().trim_end_matches('/').to_string();
+            if !public_url.is_empty() {
+                cfg.public_base_url = Some(public_url);
             }
         }
     }
