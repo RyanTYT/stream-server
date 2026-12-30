@@ -785,6 +785,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/list", get(routes::engine::list_engines))
         .route("/removeAll", get(routes::engine::remove_all_engines))
+        // BetterStremio extension: disk cache listing/deletion/file serving
+        // (includes files whose engine was removed or failed to restore).
+        .merge(routes::cache::router())
         .route(
             "/create",
             get(routes::engine::create_engine).post(routes::engine::create_engine),
