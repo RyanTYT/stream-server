@@ -382,9 +382,17 @@ async fn probe_formats(state: &AppState, video_id: &str) -> Result<Vec<YtFormat>
         warn!(%error, "yt-dlp is unavailable");
         ResolveError::Unavailable(error.to_string())
     })?;
+    let deno = crate::deno_runtime::resolve(&state.config_dir)
+        .await
+        .map_err(|error| {
+            warn!(%error, "deno is unavailable");
+            ResolveError::Unavailable(error.to_string())
+        })?;
 
     let output = ytdlp::command(&binary)
         .args([
+            "--js-runtimes",
+            &format!("deno:{}", deno.display()),
             "--quiet",
             "--no-warnings",
             "--no-playlist",

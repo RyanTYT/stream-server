@@ -45,6 +45,7 @@ pub mod jni;
 
 mod archives;
 mod cache_cleaner;
+mod deno_runtime;
 mod diagnostics;
 mod ffmpeg_setup;
 mod local_addon;
@@ -368,8 +369,15 @@ async fn run_inner(
     {
         let config_dir = config_dir.clone();
         tokio::spawn(async move {
-            if let Err(error) = ytdlp::resolve(&config_dir).await {
+            let (ytdlp_result, deno_result) = tokio::join!(
+                ytdlp::resolve(&config_dir),
+                deno_runtime::resolve(&config_dir)
+            );
+            if let Err(error) = ytdlp_result {
                 tracing::warn!(%error, "could not prepare yt-dlp; YouTube trailers will be unavailable");
+            }
+            if let Err(error) = deno_result {
+                tracing::warn!(%error, "could not prepare deno; YouTube trailers may lack formats");
             }
         });
     }
