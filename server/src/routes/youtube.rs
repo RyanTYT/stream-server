@@ -28,13 +28,6 @@ use tracing::warn;
 /// spawning an extractor process per frame.
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// Prefer a single file that already carries audio and video. `b` falls back to
-/// the best progressive format when the mp4 variant is missing; formats that
-/// only exist as separate streams are rejected, because the caller expects one
-/// URL it can hand straight to a player.
-const FORMAT_SELECTOR: &str =
-    "b[ext=mp4][vcodec!=none][acodec!=none]/b[vcodec!=none][acodec!=none]";
-
 static CACHE: Lazy<dashmap::DashMap<String, (Instant, ResolvedStream)>> =
     Lazy::new(dashmap::DashMap::new);
 
@@ -305,71 +298,40 @@ async fn resolve(state: &AppState, video_id: &str) -> Result<ResolvedStream, Res
         return Ok(entry.1.clone());
     }
 
-    let binary = ytdlp::resolve(&state.config_dir).await.map_err(|error| {
-        warn!(%error, "yt-dlp is unavailable");
-        ResolveError::Unavailable(error.to_string())
-    })?;
-
-    let output = ytdlp::command(&binary)
-        .args([
-            "--quiet",
-            "--no-warnings",
-            "--no-playlist",
-            "--dump-single-json",
-            "--format",
-            FORMAT_SELECTOR,
-            &format!("https://www.youtube.com/watch?v={video_id}"),
-        ])
-        .output()
-        .await
-        .map_err(|error| {
-            warn!(%error, path = %binary.display(), "could not run yt-dlp");
-            ResolveError::Unavailable(format!("could not run yt-dlp: {error}"))
-        })?;
-
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        warn!(video_id, detail, "yt-dlp could not resolve the video");
-        return Err(ResolveError::Extraction(detail));
-    }
-
-    let info: YtDlpInfo = serde_json::from_slice(&output.stdout).map_err(|error| {
-        warn!(%error, video_id, "could not parse yt-dlp output");
-        ResolveError::Extraction(format!("could not parse yt-dlp output: {error}"))
-    })?;
-
-    let stream = ResolvedStream::from_info(info).ok_or_else(|| {
-        warn!(video_id, "no combined audio+video format is available");
-        ResolveError::NoFormat
-    })?;
+    // Resolve formats without `--format`: yt-dlp versions differ in how they
+    // honour a format selector (older copies reject the progressive selector
+    // that newer YouTube clients require), while `--dump-single-json` returns
+    // the complete formats list consistently — the same invocation the mux
+    // route already relies on. Select the progressive track in Rust.
+    let formats = probe_formats(state, video_id).await?;
+    let stream = select_progressive(&formats).unwrap_or_else(|| {
+        // No combined format offered: point callers at the adaptive mux HLS
+        // playlist (the stream-server joins H.264 video + AAC audio with
+        // ffmpeg). WebKit plays HLS natively, so /yt/{id}.json stays usable.
+        ResolvedStream {
+            url: format!(
+                "{}/yt/{video_id}/mux/index.m3u8",
+                state.base_url.trim_end_matches('/')
+            ),
+            itag: None,
+            quality: "1080p".to_owned(),
+            container: "hls".to_owned(),
+            mime_type: "application/vnd.apple.mpegurl".to_owned(),
+            has_video: true,
+            has_audio: true,
+            is_live: false,
+            is_hls: true,
+            is_dash: false,
+            duration_ms: None,
+        }
+    });
 
     CACHE.insert(video_id.to_owned(), (Instant::now(), stream.clone()));
     Ok(stream)
 }
 
-// ── BetterStremio extension: adaptive track resolution for server-side mux ──
-
-static ADAPTIVE_CACHE: Lazy<dashmap::DashMap<String, (Instant, AdaptiveTracks)>> =
-    Lazy::new(dashmap::DashMap::new);
-
-#[derive(Clone)]
-struct AdaptiveTracks {
-    video: AdaptiveTrack,
-    audio: AdaptiveTrack,
-}
-
-#[derive(Clone)]
-struct AdaptiveTrack {
-    url: String,
-}
-
-async fn resolve_adaptive(state: &AppState, video_id: &str) -> Result<AdaptiveTracks, ResolveError> {
-    if let Some(entry) = ADAPTIVE_CACHE.get(video_id)
-        && entry.0.elapsed() < CACHE_TTL
-    {
-        return Ok(entry.1.clone());
-    }
-
+/// Run the shared no-`--format` yt-dlp probe and return the full formats list.
+async fn probe_formats(state: &AppState, video_id: &str) -> Result<Vec<YtFormat>, ResolveError> {
     let binary = ytdlp::resolve(&state.config_dir).await.map_err(|error| {
         warn!(%error, "yt-dlp is unavailable");
         ResolveError::Unavailable(error.to_string())
@@ -400,8 +362,48 @@ async fn resolve_adaptive(state: &AppState, video_id: &str) -> Result<AdaptiveTr
         warn!(%error, video_id, "could not parse yt-dlp output");
         ResolveError::Extraction(format!("could not parse yt-dlp output: {error}"))
     })?;
-    let formats = info.formats.unwrap_or_default();
+    Ok(info.formats.unwrap_or_default())
+}
 
+/// Pick the best muxed progressive MP4 (H.264 + AAC) from the formats list.
+fn select_progressive(formats: &[YtFormat]) -> Option<ResolvedStream> {
+    let best = formats
+        .iter()
+        .filter(|f| f.url.is_some())
+        .filter(|f| is_present(f.vcodec.as_deref()) && is_present(f.acodec.as_deref()))
+        .filter(|f| {
+            f.vcodec.as_deref().is_some_and(|v| v.starts_with("avc1"))
+                && f.acodec.as_deref().is_some_and(|a| a.starts_with("mp4a"))
+        })
+        .filter(|f| f.ext.as_deref() == Some("mp4"))
+        .max_by_key(|f| (f.height.unwrap_or(0), f.tbr.unwrap_or(0.0) as u64))?;
+    ResolvedStream::from_format(best)
+}
+
+// ── BetterStremio extension: adaptive track resolution for server-side mux ──
+
+static ADAPTIVE_CACHE: Lazy<dashmap::DashMap<String, (Instant, AdaptiveTracks)>> =
+    Lazy::new(dashmap::DashMap::new);
+
+#[derive(Clone)]
+struct AdaptiveTracks {
+    video: AdaptiveTrack,
+    audio: AdaptiveTrack,
+}
+
+#[derive(Clone)]
+struct AdaptiveTrack {
+    url: String,
+}
+
+async fn resolve_adaptive(state: &AppState, video_id: &str) -> Result<AdaptiveTracks, ResolveError> {
+    if let Some(entry) = ADAPTIVE_CACHE.get(video_id)
+        && entry.0.elapsed() < CACHE_TTL
+    {
+        return Ok(entry.1.clone());
+    }
+
+    let formats = probe_formats(state, video_id).await?;
     let video = formats
         .iter()
         .filter(|f| f.url.is_some())
@@ -449,15 +451,20 @@ struct YtDlpFullInfo {
     formats: Option<Vec<YtFormat>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct YtFormat {
     url: Option<String>,
+    format_id: Option<String>,
     ext: Option<String>,
     height: Option<u32>,
+    format_note: Option<String>,
     vcodec: Option<String>,
     acodec: Option<String>,
     tbr: Option<f64>,
     abr: Option<f64>,
+    duration: Option<f64>,
+    protocol: Option<String>,
+    is_live: Option<bool>,
 }
 
 enum ResolveError {
@@ -521,6 +528,35 @@ struct ResolvedStream {
 }
 
 impl ResolvedStream {
+    fn from_format(f: &YtFormat) -> Option<Self> {
+        let url = f.url.clone()?;
+        let has_video = is_present(f.vcodec.as_deref());
+        let has_audio = is_present(f.acodec.as_deref());
+        if !has_video || !has_audio {
+            return None;
+        }
+        let container = f.ext.clone().unwrap_or_else(|| "mp4".to_owned());
+        let protocol = f.protocol.clone().unwrap_or_default();
+        Some(Self {
+            url,
+            itag: f.format_id.as_deref().and_then(|id| id.parse().ok()),
+            quality: f
+                .format_note
+                .clone()
+                .filter(|note| !note.is_empty())
+                .or_else(|| f.height.map(|height| format!("{height}p")))
+                .unwrap_or_else(|| "unknown".to_owned()),
+            mime_type: mime_type(&container, f.vcodec.as_deref(), f.acodec.as_deref()),
+            container,
+            has_video,
+            has_audio,
+            is_live: f.is_live.unwrap_or(false),
+            is_hls: protocol.contains("m3u8"),
+            is_dash: protocol.contains("dash"),
+            duration_ms: f.duration.map(|seconds| (seconds * 1000.0) as u64),
+        })
+    }
+
     fn from_info(info: YtDlpInfo) -> Option<Self> {
         let url = info.url?;
         let has_video = is_present(info.vcodec.as_deref());
