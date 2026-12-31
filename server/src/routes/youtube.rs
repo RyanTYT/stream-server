@@ -52,9 +52,30 @@ struct MuxJob {
     dir: PathBuf,
     last_access: AtomicU64,
     child: StdMutex<Option<tokio::process::Child>>,
+    error: Arc<StdMutex<Option<String>>>,
 }
 
 impl MuxJob {
+    /// Some detail when ffmpeg has already exited (so the job is dead).
+    fn failed(&self) -> Option<String> {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(child) = guard.as_mut() else {
+            return None;
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let detail = self
+                    .error
+                    .lock()
+                    .ok()
+                    .and_then(|e| e.clone())
+                    .unwrap_or_else(|| format!("ffmpeg exited with {status}"));
+                Some(detail)
+            }
+            _ => None,
+        }
+    }
+
     fn touch(&self) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -85,7 +106,10 @@ fn sweep_mux_jobs() {
         .unwrap_or(0);
     let stale: Vec<String> = MUX_JOBS
         .iter()
-        .filter(|entry| now.saturating_sub(entry.value().last_access.load(Ordering::Relaxed)) > MUX_JOB_IDLE.as_secs())
+        .filter(|entry| {
+            now.saturating_sub(entry.value().last_access.load(Ordering::Relaxed)) > MUX_JOB_IDLE.as_secs()
+                || entry.value().failed().is_some()
+        })
         .map(|entry| entry.key().clone())
         .collect();
     for key in stale {
@@ -96,15 +120,25 @@ fn sweep_mux_jobs() {
 async fn ensure_mux_job(state: &AppState, video_id: &str) -> Result<Arc<MuxJob>, ResolveError> {
     sweep_mux_jobs();
     if let Some(job) = MUX_JOBS.get(video_id) {
-        job.touch();
-        return Ok(job.clone());
+        if job.failed().is_none() {
+            job.touch();
+            return Ok(job.clone());
+        }
+        drop(job);
+        MUX_JOBS.remove(video_id);
     }
+    // Resolve outside the global lock so one slow yt-dlp run doesn't block
+    // mux jobs for every other trailer.
+    let tracks = resolve_adaptive(state, video_id).await?;
     let _guard = MUX_LOCK.lock().await;
     if let Some(job) = MUX_JOBS.get(video_id) {
-        job.touch();
-        return Ok(job.clone());
+        if job.failed().is_none() {
+            job.touch();
+            return Ok(job.clone());
+        }
+        drop(job);
+        MUX_JOBS.remove(video_id);
     }
-    let tracks = resolve_adaptive(state, video_id).await?;
 
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -163,16 +197,20 @@ async fn ensure_mux_job(state: &AppState, video_id: &str) -> Result<Arc<MuxJob>,
         }
     };
 
-    if let Some(stderr) = child.stderr.take() {
+    let error: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    if let Some(mut stderr) = child.stderr.take() {
         let video_id = video_id.to_owned();
+        let error_slot = Arc::clone(&error);
         tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
-            let mut reader = stderr;
             let mut buf = String::new();
-            let _ = reader.read_to_string(&mut buf).await;
+            let _ = stderr.read_to_string(&mut buf).await;
             let detail = buf.trim();
             if !detail.is_empty() {
                 warn!(video_id, detail, "ffmpeg YouTube mux failed");
+                if let Ok(mut slot) = error_slot.lock() {
+                    *slot = Some(detail.to_owned());
+                }
             }
         });
     }
@@ -181,6 +219,7 @@ async fn ensure_mux_job(state: &AppState, video_id: &str) -> Result<Arc<MuxJob>,
         dir,
         last_access: AtomicU64::new(0),
         child: StdMutex::new(Some(child)),
+        error,
     });
     job.touch();
     MUX_JOBS.insert(video_id.to_owned(), Arc::clone(&job));
@@ -203,6 +242,12 @@ pub async fn youtube_mux_playlist_handler(
     let playlist = job.dir.join("index.m3u8");
     let deadline = Instant::now() + MUX_PLAYLIST_WAIT;
     loop {
+        if let Some(detail) = job.failed() {
+            warn!(video_id, detail = %detail, "YouTube mux job failed");
+            remove_mux_job(video_id, &job);
+            return (StatusCode::BAD_GATEWAY, format!("YouTube mux failed: {detail}"))
+                .into_response();
+        }
         if let Ok(text) = std::fs::read_to_string(&playlist)
             && text.contains("#EXTINF")
             && text.contains("seg_")
@@ -214,10 +259,20 @@ pub async fn youtube_mux_playlist_handler(
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
         if Instant::now() >= deadline {
+            remove_mux_job(video_id, &job);
             return (StatusCode::GATEWAY_TIMEOUT, "YouTube mux did not start in time")
                 .into_response();
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn remove_mux_job(video_id: &str, job: &Arc<MuxJob>) {
+    if let Some(entry) = MUX_JOBS.get(video_id)
+        && Arc::ptr_eq(entry.value(), job)
+    {
+        drop(entry);
+        MUX_JOBS.remove(video_id);
     }
 }
 
@@ -242,6 +297,11 @@ pub async fn youtube_mux_segment_handler(
     let path = job.dir.join(&file);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
+        if let Some(detail) = job.failed() {
+            remove_mux_job(&id, &job);
+            return (StatusCode::BAD_GATEWAY, format!("YouTube mux failed: {detail}"))
+                .into_response();
+        }
         if let Ok(bytes) = tokio::fs::read(&path).await {
             return Response::builder()
                 .header(header::CONTENT_TYPE, "video/mp2t")
@@ -304,28 +364,10 @@ async fn resolve(state: &AppState, video_id: &str) -> Result<ResolvedStream, Res
     // the complete formats list consistently — the same invocation the mux
     // route already relies on. Select the progressive track in Rust.
     let formats = probe_formats(state, video_id).await?;
-    let stream = select_progressive(&formats).unwrap_or_else(|| {
-        // No combined format offered: point callers at the adaptive mux HLS
-        // playlist (the stream-server joins H.264 video + AAC audio with
-        // ffmpeg). WebKit plays HLS natively, so /yt/{id}.json stays usable.
-        ResolvedStream {
-            url: format!(
-                "{}/yt/{video_id}/mux/index.m3u8",
-                state.base_url.trim_end_matches('/')
-            ),
-            itag: None,
-            quality: "1080p".to_owned(),
-            container: "hls".to_owned(),
-            mime_type: "application/vnd.apple.mpegurl".to_owned(),
-            has_video: true,
-            has_audio: true,
-            is_live: false,
-            is_hls: true,
-            is_dash: false,
-            duration_ms: None,
-        }
-    });
-
+    // Only report a directly playable progressive format here. When none is
+    // offered the client falls back to the adaptive mux HLS route and waits
+    // until that playlist is actually ready before mounting a video.
+    let stream = select_progressive(&formats).ok_or(ResolveError::NoFormat)?;
     CACHE.insert(video_id.to_owned(), (Instant::now(), stream.clone()));
     Ok(stream)
 }
