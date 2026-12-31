@@ -63,6 +63,10 @@ impl MuxJob {
             return None;
         };
         match child.try_wait() {
+            // ffmpeg exiting cleanly means the whole HLS playlist and all
+            // segments are written — a completed job, not a failed one. Keep
+            // serving those files until the idle sweeper removes the job.
+            Ok(Some(status)) if status.success() => None,
             Ok(Some(status)) => {
                 let detail = self
                     .error
