@@ -205,7 +205,7 @@ pub struct ServerSettings {
     #[serde(rename = "cacheRoot")]
     pub cache_root: String,
     #[serde(rename = "cacheSize")]
-    pub cache_size: f64,
+    pub cache_size: Option<f64>,
     #[serde(rename = "proxyStreamsEnabled")]
     pub proxy_streams_enabled: bool,
     #[serde(rename = "btMaxConnections")]
@@ -493,7 +493,7 @@ impl Default for ServerSettings {
                 .unwrap_or_else(|_| "/usr/bin/stremio-server".to_string()),
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             cache_root,
-            cache_size: 10.0 * 1024.0 * 1024.0 * 1024.0, // 10GB
+            cache_size: Some(2.0 * 1024.0 * 1024.0 * 1024.0), // 2GB (matches Stremio)
             proxy_streams_enabled: false,
             bt_max_connections: enginefs::backend::DEFAULT_BT_MAX_CONNECTIONS,
             bt_handshake_timeout: 20000,
@@ -563,9 +563,10 @@ pub async fn update_settings(state: &AppState, payload: &Value) -> anyhow::Resul
         }
         if let Some(v) = obj.get("cacheSize") {
             if v.is_null() {
-                settings.cache_size = 0.0;
+                // null = no limit (Stremio's "Infinite" option)
+                settings.cache_size = None;
             } else if let Some(n) = v.as_f64() {
-                settings.cache_size = n;
+                settings.cache_size = Some(n.max(0.0));
             }
         }
         if let Some(v) = obj.get("cacheRoot")
@@ -773,6 +774,9 @@ pub async fn update_settings(state: &AppState, payload: &Value) -> anyhow::Resul
 
     // Save to disk
     state.save_settings().await?;
+
+    // Apply the cache budget immediately when cacheSize/settings change.
+    let _ = crate::routes::cache::trim_cache(&state).await;
 
     Ok(())
 }

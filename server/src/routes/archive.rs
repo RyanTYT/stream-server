@@ -204,7 +204,7 @@ async fn select_archive_file(
     let settings = state.settings.read().await;
     let cache_config = crate::archives::CacheConfig {
         cache_dir: Some(std::path::PathBuf::from(&settings.cache_root)),
-        _cache_size: settings.cache_size as u64,
+        _cache_size: settings.cache_size.unwrap_or(0.0).max(0.0) as u64,
     };
     drop(settings);
 
@@ -516,7 +516,7 @@ async fn stream_file(
         let settings = state.settings.read().await;
         let cache_config = crate::archives::CacheConfig {
             cache_dir: Some(std::path::PathBuf::from(&settings.cache_root)),
-            _cache_size: settings.cache_size as u64,
+            _cache_size: settings.cache_size.unwrap_or(0.0).max(0.0) as u64,
         };
         drop(settings);
 

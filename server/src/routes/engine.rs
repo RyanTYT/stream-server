@@ -22,6 +22,10 @@ pub struct CreateEngineRequest {
     pub file_must_include: Vec<String>,
     #[serde(rename = "guessFileIdx")]
     pub guess_file_idx: Option<serde_json::Value>,
+    /// BetterStremio extension: created by the Downloads queue — pin its cache
+    /// files server-side so the cache budget never evicts them.
+    #[serde(default)]
+    pub download: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -55,7 +59,17 @@ pub async fn create_engine(
         .await
     {
         Ok(engine) => {
+            let info_hash = engine.info_hash.clone();
             let stats = stats_with_guess(&engine, &file_must_include, should_guess).await;
+            if payload.download == Some(true) {
+                let name = stats
+                    .get("name")
+                    .or_else(|| stats.get("streamName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                crate::routes::cache::pin_download(&state, &info_hash, &name).await;
+            }
             Json(stats)
         }
         Err(e) => Json(json!({ "error": e.to_string() })),
@@ -79,10 +93,14 @@ pub async fn remove_engine(
     axum::extract::Path(info_hash): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<RemoveQuery>,
 ) -> impl IntoResponse {
+    let ih = info_hash.to_lowercase();
     state
         .stream_engine()
-        .remove_engine_with_files(&info_hash.to_lowercase(), q.files.unwrap_or(false))
+        .remove_engine_with_files(&ih, q.files.unwrap_or(false))
         .await;
+    if q.files.unwrap_or(false) {
+        crate::routes::cache::remove_pin_for_hash(&state, &ih).await;
+    }
     Json(json!({}))
 }
 
@@ -98,6 +116,9 @@ pub async fn remove_all_engines(
         engine_fs
             .remove_engine_with_files(&ih, q.files.unwrap_or(false))
             .await;
+        if q.files.unwrap_or(false) {
+            crate::routes::cache::remove_pin_for_hash(&state, &ih).await;
+        }
     }
     Json(json!({}))
 }
@@ -148,6 +169,10 @@ pub struct CreateMagnetRequest {
     pub file_must_include: Vec<String>,
     #[serde(rename = "guessFileIdx")]
     pub guess_file_idx: Option<serde_json::Value>,
+    /// BetterStremio extension: created by the Downloads queue — pin its cache
+    /// files server-side so the cache budget never evicts them.
+    #[serde(default)]
+    pub download: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -183,7 +208,17 @@ pub async fn create_magnet(
         .await
     {
         Ok(engine) => {
+            let info_hash = engine.info_hash.clone();
             let stats = stats_with_guess(&engine, &file_must_include, should_guess).await;
+            if payload.download == Some(true) {
+                let name = stats
+                    .get("name")
+                    .or_else(|| stats.get("streamName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                crate::routes::cache::pin_download(&state, &info_hash, &name).await;
+            }
             Json(stats)
         }
         Err(e) => Json(json!({ "error": e.to_string() })),

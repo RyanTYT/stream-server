@@ -389,7 +389,7 @@ async fn run_inner(
 
     let backend_config = enginefs::backend::BackendConfig {
         cache: enginefs::backend::priorities::EngineCacheConfig {
-            size: settings.cache_size as u64,
+            size: settings.cache_size.unwrap_or(0.0).max(0.0) as u64,
             enabled: true,
         },
         growler: enginefs::backend::Growler::default(),
