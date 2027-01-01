@@ -1,5 +1,11 @@
 use anyhow::Context;
-use axum::{Router, extract::State, http::StatusCode, response::Redirect, routing::get};
+use axum::{
+    Router,
+    extract::State,
+    http::StatusCode,
+    response::Redirect,
+    routing::{get, post},
+};
 use enginefs::EngineFS;
 pub use state::AppState;
 use std::{
@@ -47,6 +53,7 @@ mod archives;
 mod cache_cleaner;
 mod deno_runtime;
 mod diagnostics;
+mod hls_sessions;
 mod ffmpeg_setup;
 mod local_addon;
 mod routes;
@@ -862,6 +869,22 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/proxy", routes::proxy::router())
         .nest("/ftp", routes::ftp::router())
         .route("/samples/{filename}", get(routes::system::get_samples))
+        .route(
+            "/hls-session/{id}/pause",
+            post(routes::hls::hls_session_pause),
+        )
+        .route(
+            "/hls-session/{id}/resume",
+            post(routes::hls::hls_session_resume),
+        )
+        .route(
+            "/hls-session/{id}/stop",
+            post(routes::hls::hls_session_stop),
+        )
+        .route(
+            "/hls-session/{id}/status",
+            get(routes::hls::hls_session_status),
+        )
         .route("/hlsv2/status", get(routes::hls::hls_status))
         .route("/hlsv2/{id}/destroy", get(routes::hls::hls_destroy))
         .route("/hlsv2/{id}/burn", get(routes::hls::hls_burn))

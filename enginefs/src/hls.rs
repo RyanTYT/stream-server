@@ -504,6 +504,80 @@ impl HlsEngine {
         m3u
     }
 
+
+    /// Start a continuous segmenter that encodes the full remainder of the
+    /// input into `seg-{start_number}.ts`, `seg-{start_number+1}.ts`, ... in
+    /// the directory of `output_pattern`. All segments share one encoder clock
+    /// (same input timestamps via `-copyts`) so remote HLS playback cannot drift
+    /// between audio and video.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_hls_segmenter(
+        input_path: &str,
+        start: f64,
+        audio_stream_index: Option<usize>,
+        config: &TranscodeConfig,
+        output_pattern: &str,
+        start_number: usize,
+        segment_duration: f64,
+        registry: Option<&std::sync::Arc<crate::process_registry::ChildRegistry>>,
+    ) -> anyhow::Result<TranscodeProcess> {
+        let mut cmd = build_transcode_command(input_path, start, None, audio_stream_index, config);
+        let force_key_frames = format!("expr:gte(t,n_forced*{:.3})", segment_duration);
+        cmd.args(["-force_key_frames", &force_key_frames]);
+        cmd.args([
+            "-f",
+            "segment",
+            "-segment_format",
+            "mpegts",
+            "-segment_time",
+            &format!("{:.3}", segment_duration),
+            "-segment_start_number",
+            &start_number.to_string(),
+            "-segment_format_options",
+            "mpegts_copyts=1",
+            output_pattern,
+        ]);
+
+        tracing::info!(
+            input = %input_path,
+            start = start,
+            audio = ?audio_stream_index,
+            pattern = %output_pattern,
+            "Starting continuous HLS segmenter"
+        );
+
+        #[allow(clippy::zombie_processes)]
+        let mut child = cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("Failed to spawn continuous HLS ffmpeg: {:?}", cmd))?;
+
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if !line.trim().is_empty() {
+                        tracing::warn!("FFmpeg HLS session stderr: {}", line.trim());
+                    }
+                    line.clear();
+                }
+            });
+        }
+
+        let owned_registry;
+        let registry = match registry {
+            Some(r) => r,
+            None => {
+                owned_registry = crate::process_registry::ChildRegistry::new();
+                &owned_registry
+            }
+        };
+        let child = registry.track(child, true).await;
+        Ok(TranscodeProcess { inner: child })
+    }
+
     /// Transcode one HLS segment with video and (optional) audio muxed into a
     /// single MPEG-TS. Running one FFmpeg instance per segment keeps the two
     /// tracks' timestamps aligned; separate video/audio processes produced
@@ -516,6 +590,60 @@ impl HlsEngine {
         config: &TranscodeConfig,
         registry: Option<&std::sync::Arc<crate::process_registry::ChildRegistry>>,
     ) -> anyhow::Result<TranscodeProcess> {
+        let mut cmd = build_transcode_command(
+            input_path,
+            start,
+            Some(duration),
+            audio_stream_index,
+            config,
+        );
+
+        cmd.args(["-mpegts_copyts", "1", "-f", "mpegts", "pipe:1"]);
+
+        tracing::debug!("FFmpeg muxed segment command (HLS V2): {:?}", cmd);
+
+        #[allow(clippy::zombie_processes)]
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("Failed to spawn ffmpeg for segment: {:?}", cmd))?;
+
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if !line.trim().is_empty() {
+                        tracing::warn!("FFmpeg segment stderr: {}", line.trim());
+                    }
+                    line.clear();
+                }
+            });
+        }
+
+        let owned_registry;
+        let registry = match registry {
+            Some(r) => r,
+            None => {
+                owned_registry = crate::process_registry::ChildRegistry::new();
+                &owned_registry
+            }
+        };
+        let child = registry.track(child, true).await;
+
+        Ok(TranscodeProcess { inner: child })
+    }
+
+}
+
+fn build_transcode_command(
+    input_path: &str,
+    start: f64,
+    duration: Option<f64>,
+    audio_stream_index: Option<usize>,
+    config: &TranscodeConfig,
+) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new("ffmpeg");
         configure_low_impact_ffmpeg(&mut cmd);
 
@@ -549,8 +677,11 @@ impl HlsEngine {
             cmd.arg("-ss").arg(format!("{:.3}", start));
         }
         cmd.arg("-i").arg(input_path);
-        let end = format!("{:.3}", start + duration);
-        cmd.args(["-copyts", "-to", &end]);
+        cmd.arg("-copyts");
+        if let Some(duration) = duration {
+            let end = format!("{:.3}", start + duration);
+            cmd.args(["-to", &end]);
+        }
 
         let threads = video_thread_count(config);
         cmd.args(["-threads", &threads]);
@@ -649,45 +780,8 @@ impl HlsEngine {
             ]);
         }
 
-        cmd.args(["-mpegts_copyts", "1", "-f", "mpegts", "pipe:1"]);
-
-        tracing::debug!("FFmpeg muxed segment command (HLS V2): {:?}", cmd);
-
-        #[allow(clippy::zombie_processes)]
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("Failed to spawn ffmpeg for segment: {:?}", cmd))?;
-
-        if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                let mut line = String::new();
-                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                    if !line.trim().is_empty() {
-                        tracing::warn!("FFmpeg segment stderr: {}", line.trim());
-                    }
-                    line.clear();
-                }
-            });
-        }
-
-        let owned_registry;
-        let registry = match registry {
-            Some(r) => r,
-            None => {
-                owned_registry = crate::process_registry::ChildRegistry::new();
-                &owned_registry
-            }
-        };
-        let child = registry.track(child, true).await;
-
-        Ok(TranscodeProcess { inner: child })
-    }
-
+    cmd
 }
-
 fn configure_low_impact_ffmpeg(_cmd: &mut Command) {
     #[cfg(windows)]
     {

@@ -432,6 +432,17 @@ async fn get_stream_playlist(
         .into_response()
 }
 
+fn query_session_id(raw_query: Option<&str>) -> Option<String> {
+    let query = raw_query?;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "session" && !value.is_empty() {
+            return urlencoding::decode(value).map(|v| v.into_owned()).ok();
+        }
+    }
+    None
+}
+
 fn query_audio_index(raw_query: Option<&str>) -> Option<usize> {
     let query = raw_query?;
     for pair in query.split('&') {
@@ -562,6 +573,33 @@ async fn get_segment(
         None
     };
 
+    // MyStremio extension: persistent HLS session path (continuous ffmpeg).
+    if let Some(session_id) = query_session_id(raw_query.as_deref()) {
+        let request = crate::hls_sessions::SegmentRequest {
+            session_id,
+            seg_index,
+            start,
+            input_path: transcode_input_path,
+            audio_stream_index,
+            config,
+            registry: engine.child_procs.clone(),
+        };
+        return match state.hls_sessions.request_segment(request).await {
+            Ok(bytes) => (
+                [
+                    (axum::http::header::CONTENT_TYPE, "video/mp2t"),
+                    (
+                        axum::http::header::CACHE_CONTROL,
+                        "private, max-age=3600, immutable",
+                    ),
+                ],
+                bytes,
+            )
+                .into_response(),
+            Err((status, message)) => (status, message).into_response(),
+        };
+    }
+
     tracing::debug!(
         "Transcoding muxed segment: segment={}, start={:.2}s, audio={:?}, input={}",
         seg_index,
@@ -677,6 +715,46 @@ async fn get_segment(
         body,
     )
         .into_response()
+}
+
+pub async fn hls_session_pause(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.hls_sessions.pause(&id).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err((status, message)) => (status, message).into_response(),
+    }
+}
+
+pub async fn hls_session_resume(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.hls_sessions.resume(&id).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err((status, message)) => (status, message).into_response(),
+    }
+}
+
+pub async fn hls_session_stop(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.hls_sessions.stop(&id).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err((status, message)) => (status, message).into_response(),
+    }
+}
+
+pub async fn hls_session_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.hls_sessions.status(&id).await {
+        Ok(value) => Json(value).into_response(),
+        Err((status, message)) => (status, message).into_response(),
+    }
 }
 
 pub async fn get_probe(

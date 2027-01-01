@@ -93,6 +93,18 @@ impl ChildRegistry {
 }
 
 impl TrackedChild {
+    /// OS pid of the child, if it has not been reaped yet.
+    pub async fn pid(&self) -> Option<u32> {
+        self.child.lock().await.id()
+    }
+
+    /// Ask the child to terminate and reap it.
+    pub async fn kill_and_wait(&self) {
+        let mut guard = self.child.lock().await;
+        let _ = guard.start_kill();
+        let _ = guard.wait().await;
+    }
+
     /// Take the child's stdout (segment streaming owns the pipe; the registry
     /// never needs it).
     pub async fn stdout_take(&self) -> Option<ChildStdout> {
