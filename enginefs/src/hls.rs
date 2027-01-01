@@ -783,15 +783,21 @@ fn build_transcode_command(
         }
         cmd.args(["-g", &gop, "-keyint_min", &gop]);
 
-        let video_bitrate_num = config
-            .video_bitrate
-            .trim_end_matches('M')
-            .parse::<u32>()
-            .unwrap_or(15);
-        let bufsize = video_bitrate_num * 2;
-        cmd.args(["-b:v", &format!("{}", video_bitrate_num * 1_000_000)]);
-        cmd.args(["-maxrate", &format!("{}", video_bitrate_num * 1_000_000)]);
-        cmd.args(["-bufsize", &format!("{}", bufsize * 1_000_000)]);
+        let is_vaapi = config
+            .hwaccel
+            .as_ref()
+            .is_some_and(|hw| hw.encoder == "h264_vaapi");
+        if !is_vaapi {
+            let video_bitrate_num = config
+                .video_bitrate
+                .trim_end_matches('M')
+                .parse::<u32>()
+                .unwrap_or(15);
+            let bufsize = video_bitrate_num * 2;
+            cmd.args(["-b:v", &format!("{}", video_bitrate_num * 1_000_000)]);
+            cmd.args(["-maxrate", &format!("{}", video_bitrate_num * 1_000_000)]);
+            cmd.args(["-bufsize", &format!("{}", bufsize * 1_000_000)]);
+        }
 
         if audio_stream_index.is_some() {
             // Do NOT reset audio timestamps with first_pts=0/apad here: that
@@ -975,6 +981,14 @@ mod tests {
         let input = args.iter().position(|a| a == "-i").expect("-i missing");
         assert!(re < input, "-re must precede -i");
         assert!(args.iter().any(|a| a == "-vaapi_device"));
+        let rc = args
+            .iter()
+            .position(|a| a == "-rc_mode")
+            .expect("-rc_mode missing");
+        assert_eq!(args[rc + 1], "CQP");
+        assert!(args.iter().any(|a| a == "-qp"));
+        assert!(!args.iter().any(|a| a == "-b:v"));
+        assert!(!args.iter().any(|a| a == "-maxrate"));
         let vf = args.iter().position(|a| a == "-vf").expect("-vf missing");
         assert!(args[vf + 1].contains("hwupload"));
         assert!(!args[vf + 1].contains("yuv420p"));

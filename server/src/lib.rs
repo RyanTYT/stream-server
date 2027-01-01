@@ -878,6 +878,10 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::hls::hls_session_resume),
         )
         .route(
+            "/hls-session/{id}/heartbeat",
+            post(routes::hls::hls_session_heartbeat),
+        )
+        .route(
             "/hls-session/{id}/stop",
             post(routes::hls::hls_session_stop),
         )

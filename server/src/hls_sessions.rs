@@ -40,6 +40,8 @@ struct SessionState {
     /// Segments below this index have been pruned; requesting one requires a
     /// respawn instead of waiting for the segmenter to encode forward to it.
     pruned_before: usize,
+    info_hash: Option<String>,
+    file_idx: Option<usize>,
 }
 
 struct Session {
@@ -50,6 +52,8 @@ pub struct SegmentRequest {
     pub session_id: String,
     pub seg_index: usize,
     pub start: f64,
+    pub info_hash: String,
+    pub file_idx: usize,
     pub input_path: String,
     pub audio_stream_index: Option<usize>,
     pub config: TranscodeConfig,
@@ -209,16 +213,39 @@ impl HlsSessionManager {
         Ok(())
     }
 
-    pub async fn resume(&self, id: &str) -> SessionResult<()> {
+    /// Refresh a session's idle deadline while the player is paused. Returns
+    /// whether the session still exists so the client can recreate it on resume.
+    pub async fn heartbeat(&self, id: &str) -> SessionResult<bool> {
         if !valid_session_id(id) {
             return Err((StatusCode::BAD_REQUEST, "Invalid session id".into()));
         }
         let Some(session) = self.find(id).await else {
-            return Ok(());
+            return Ok(false);
         };
         let mut st = session.state.lock().await;
         if st.stopped {
-            return Ok(());
+            return Ok(false);
+        }
+        st.last_activity = Instant::now();
+        Ok(true)
+    }
+
+    pub async fn target(&self, id: &str) -> Option<(String, usize)> {
+        let session = self.find(id).await?;
+        let st = session.state.lock().await;
+        Some((st.info_hash.clone()?, st.file_idx?))
+    }
+
+    pub async fn resume(&self, id: &str) -> SessionResult<bool> {
+        if !valid_session_id(id) {
+            return Err((StatusCode::BAD_REQUEST, "Invalid session id".into()));
+        }
+        let Some(session) = self.find(id).await else {
+            return Ok(false);
+        };
+        let mut st = session.state.lock().await;
+        if st.stopped {
+            return Ok(false);
         }
         st.last_activity = Instant::now();
         #[cfg(unix)]
@@ -230,7 +257,7 @@ impl HlsSessionManager {
                 st.paused = false;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub async fn stop(&self, id: &str) -> SessionResult<()> {
@@ -296,6 +323,8 @@ impl HlsSessionManager {
                 last_exit: None,
                 last_activity: Instant::now(),
                 pruned_before: 0,
+                info_hash: None,
+                file_idx: None,
             }),
         });
         sessions.insert(id.to_string(), session.clone());
@@ -513,6 +542,8 @@ async fn spawn_at(
     st.spawned_from = Some(req.seg_index);
     st.audio_stream_index = req.audio_stream_index;
     st.input_path = Some(req.input_path.clone());
+    st.info_hash = Some(req.info_hash.clone());
+    st.file_idx = Some(req.file_idx);
     Ok(())
 }
 
@@ -558,6 +589,8 @@ mod tests {
                 last_exit: None,
                 last_activity: Instant::now(),
                 pruned_before: 0,
+                info_hash: None,
+                file_idx: None,
             }),
         }
     }
@@ -603,6 +636,47 @@ mod tests {
         assert!(dir.join("seg-106.ts").exists());
         assert!(dir.join("seg-140.ts").exists());
 
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn heartbeat_keeps_paused_session_and_resume_reports_missing() {
+        let id = "test-heartbeat-session";
+        let dir = std::env::temp_dir().join(format!(
+            "mystremio-heartbeat-test-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let manager = HlsSessionManager {
+            sessions: Mutex::new(HashMap::new()),
+            root: dir.clone(),
+        };
+        let session = Arc::new(test_session(dir.clone()));
+        {
+            let mut st = session.state.lock().await;
+            st.last_activity = Instant::now() - SESSION_IDLE - Duration::from_secs(1);
+            st.paused = true;
+            st.info_hash = Some("abc".into());
+            st.file_idx = Some(2);
+        }
+        manager
+            .sessions
+            .lock()
+            .await
+            .insert(id.to_string(), session);
+
+        assert!(manager.heartbeat(id).await.unwrap());
+        assert_eq!(manager.target(id).await, Some(("abc".into(), 2)));
+        manager.sweep().await;
+        assert!(manager.sessions.lock().await.contains_key(id));
+
+        assert!(manager.resume(id).await.unwrap());
+        assert!(!manager.resume("missing-session-id").await.unwrap());
+        assert!(!manager.heartbeat("missing-session-id").await.unwrap());
+
+        manager.stop(id).await.unwrap();
+        assert!(!manager.resume(id).await.unwrap());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

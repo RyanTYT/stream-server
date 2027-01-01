@@ -244,7 +244,14 @@ impl HwAccelConfig {
             hwaccel: Some("vaapi".into()),
             device: Some(device),
             // -vaapi_device is added before -i by the transcode command builder.
-            extra_args: vec![],
+            // Most iGPU VAAPI drivers only support CQP rate control (CBR/VBR
+            // options like -b:v are rejected); keep the encoder in CQP mode.
+            extra_args: vec![
+                "-rc_mode".into(),
+                "CQP".into(),
+                "-qp".into(),
+                "23".into(),
+            ],
             pix_fmt: None, // VAAPI handles format internally
         }
     }
@@ -378,7 +385,8 @@ mod tests {
         let config = HwAccelConfig::from_transcode_profile(&available, None);
         assert_eq!(config.encoder, "h264_vaapi");
         assert!(config.device.is_some());
-        assert!(config.extra_args.is_empty());
+        assert!(config.extra_args.iter().any(|a| a == "-rc_mode"));
+        assert!(config.extra_args.iter().any(|a| a == "CQP"));
     }
 
     #[test]

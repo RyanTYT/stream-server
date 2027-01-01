@@ -579,6 +579,8 @@ async fn get_segment(
             session_id,
             seg_index,
             start,
+            info_hash: info_hash.clone(),
+            file_idx,
             input_path: transcode_input_path,
             audio_stream_index,
             config,
@@ -731,8 +733,27 @@ pub async fn hls_session_resume(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
+    // Long pauses can let the torrent's playback lease expire. Reactivate it
+    // before resuming the paused ffmpeg process so a partial HTTP stream can
+    // continue reading.
+    if let Some((info_hash, file_idx)) = state.hls_sessions.target(&id).await {
+        state
+            .stream_engine()
+            .refresh_hls_playback(&info_hash, file_idx, "hls-resume")
+            .await;
+    }
     match state.hls_sessions.resume(&id).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(found) => Json(serde_json::json!({ "ok": true, "found": found })).into_response(),
+        Err((status, message)) => (status, message).into_response(),
+    }
+}
+
+pub async fn hls_session_heartbeat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.hls_sessions.heartbeat(&id).await {
+        Ok(found) => Json(serde_json::json!({ "ok": true, "found": found })).into_response(),
         Err((status, message)) => (status, message).into_response(),
     }
 }
