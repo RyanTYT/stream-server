@@ -238,7 +238,7 @@ pub async fn get_master_playlist(
     };
 
     let query_str = raw_query.as_deref().unwrap_or("");
-    let subtitle_tracks = engine.find_subtitle_tracks().await;
+    let subtitle_tracks = engine.find_subtitle_tracks(Some(&state.base_url)).await;
 
     let playlist = enginefs::hls::HlsEngine::get_master_playlist(
         &probe,

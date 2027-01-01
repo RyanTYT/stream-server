@@ -86,7 +86,10 @@ pub async fn opensub_hash_path(
 
 #[derive(serde::Deserialize)]
 pub struct SubtitlesTracksQuery {
-    #[serde(rename = "subsUrl")]
+    // Stremio clients send `subsUrl`; older builds of our player sent
+    // `subs_url`. Accept both so neither side breaks embedded/external
+    // subtitle discovery.
+    #[serde(rename = "subsUrl", alias = "subs_url")]
     pub subs_url: Option<String>,
 }
 
@@ -107,7 +110,7 @@ pub async fn subtitles_tracks(
     if let Some(info_hash) = info_hash
         && let Some(engine) = state.stream_engine().get_engine(&info_hash).await
     {
-        let tracks: Vec<SubtitleTrack> = engine.find_subtitle_tracks().await;
+        let tracks: Vec<SubtitleTrack> = engine.find_subtitle_tracks(Some(&state.base_url)).await;
 
         let result: Vec<serde_json::Value> = tracks
             .into_iter()
@@ -144,7 +147,11 @@ pub async fn get_subtitles_vtt(
                 let track_id = file_idx;
 
                 match engine
-                    .extract_embedded_subtitle(main_file_idx, track_id)
+                    .extract_embedded_subtitle(
+                        main_file_idx,
+                        track_id,
+                        Some(&state.base_url),
+                    )
                     .await
                 {
                     Ok(content) => {
@@ -299,4 +306,29 @@ fn apply_subtitle_offset(content: &str, offset_ms: i64) -> String {
             format!("{h:02}:{m:02}:{s:02}{}{ms:03}", &caps[4])
         })
         .to_string()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::SubtitlesTracksQuery;
+
+    #[test]
+    fn subtitles_tracks_query_accepts_canonical_and_legacy_names() {
+        let canonical: SubtitlesTracksQuery =
+            serde_json::from_value(serde_json::json!({ "subsUrl": "http://127.0.0.1:11470/stream/abc/0" }))
+                .unwrap();
+        assert_eq!(
+            canonical.subs_url.as_deref(),
+            Some("http://127.0.0.1:11470/stream/abc/0")
+        );
+
+        let legacy: SubtitlesTracksQuery =
+            serde_json::from_value(serde_json::json!({ "subs_url": "http://127.0.0.1:11470/stream/abc/0" }))
+                .unwrap();
+        assert_eq!(
+            legacy.subs_url.as_deref(),
+            Some("http://127.0.0.1:11470/stream/abc/0")
+        );
+    }
 }

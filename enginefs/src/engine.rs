@@ -535,7 +535,16 @@ impl<H: TorrentHandle> Engine<H> {
         Ok(format!("{:016x}", hash))
     }
 
-    pub async fn find_subtitle_tracks(&self) -> Vec<SubtitleTrack> {
+    fn http_stream_url(&self, base_url: &str, file_idx: usize) -> String {
+        format!(
+            "{}/stream/{}/{}?enginefs-intent=hls",
+            base_url.trim_end_matches('/'),
+            self.info_hash,
+            file_idx
+        )
+    }
+
+    pub async fn find_subtitle_tracks(&self, base_url: Option<&str>) -> Vec<SubtitleTrack> {
         tracing::info!(
             "[SUBTITLES] find_subtitle_tracks called for info_hash={}",
             self.info_hash
@@ -584,17 +593,20 @@ impl<H: TorrentHandle> Engine<H> {
                 file_idx
             );
 
-            // Get local file path and probe for embedded subtitles
-            if let Some(file_path) = self.handle.get_file_path(file_idx).await {
-                // CRITICAL FIX: Prepare the file for streaming BEFORE probing
-                // This ensures the main video file is prioritized and header pieces are downloaded
-                if let Err(e) = self.handle.prepare_file_for_streaming(file_idx).await {
-                    tracing::warn!("[SUBTITLES] prepare_file_for_streaming failed: {}", e);
-                    // Continue anyway, probe might fail but worth a try
-                }
-
-                tracing::info!("[SUBTITLES] Probing file at path: {}", file_path);
-                match probe_embedded_subtitles(&file_path).await {
+            // Get local file path and probe for embedded subtitles. Backends
+            // without a local path (librqbit) fall back to the loopback stream
+            // URL so ffprobe can read the file over HTTP.
+            if let Err(e) = self.handle.prepare_file_for_streaming(file_idx).await {
+                tracing::warn!("[SUBTITLES] prepare_file_for_streaming failed: {}", e);
+                // Continue anyway, probe might fail but worth a try
+            }
+            let probe_target = match self.handle.get_file_path(file_idx).await {
+                Some(file_path) => Some(file_path),
+                None => base_url.map(|base| self.http_stream_url(base, file_idx)),
+            };
+            if let Some(probe_target) = probe_target {
+                tracing::info!("[SUBTITLES] Probing file at: {}", probe_target);
+                match probe_embedded_subtitles(&probe_target).await {
                     Ok(embedded) => {
                         tracing::info!("[SUBTITLES] Probed {} embedded tracks", embedded.len());
                         for (stream_idx, lang, title) in embedded {
@@ -622,7 +634,7 @@ impl<H: TorrentHandle> Engine<H> {
                 }
             } else {
                 tracing::warn!(
-                    "[SUBTITLES] Could not get file path for probing idx={}",
+                    "[SUBTITLES] Could not resolve probe target for idx={}",
                     file_idx
                 );
             }
@@ -643,6 +655,7 @@ impl<H: TorrentHandle> Engine<H> {
         &self,
         file_idx: usize,
         track_id: usize,
+        base_url: Option<&str>,
     ) -> anyhow::Result<String> {
         // Special ID format: 1000 + stream_index
         if track_id < 1000 {
@@ -650,14 +663,17 @@ impl<H: TorrentHandle> Engine<H> {
         }
         let stream_index = track_id - 1000;
 
-        let file_path = self
-            .handle
-            .get_file_path(file_idx)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("File not found locally"))?;
-
         // Prepare file for streaming first to ensure we have enough data
         self.handle.prepare_file_for_streaming(file_idx).await?;
+
+        let input = match self.handle.get_file_path(file_idx).await {
+            Some(file_path) => file_path,
+            None => base_url
+                .map(|base| self.http_stream_url(base, file_idx))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("File not found locally and no stream URL fallback")
+                })?,
+        };
 
         // Use ffmpeg to extract and convert to VTT
         // ffmpeg -i input.mkv -map 0:s:INDEX -c:s webvtt -f webvtt -
@@ -665,7 +681,7 @@ impl<H: TorrentHandle> Engine<H> {
 
         // Add hardware acceleration flags if available (might speed up decoding even for subs)
         cmd.arg("-y"); // Overwrite output (though we output to stdout)
-        cmd.arg("-i").arg(&file_path);
+        cmd.arg("-i").arg(&input);
 
         // Map the specific subtitle stream
         // Note: stream_index from probe is absolute index among subtitles
