@@ -72,7 +72,7 @@ pub async fn heartbeat() -> impl IntoResponse {
     Json(json!({ "success": true }))
 }
 
-/// BetterStremio extension: trailer host page.
+/// MyStremio extension: trailer host page.
 ///
 /// YouTube added error 153 (2025-07-09): embedded players must identify
 /// themselves via a trusted http(s) Referer/origin. The Tauri webview's page
@@ -112,7 +112,7 @@ const TRAILER_HOST_HTML: &str = r#"<!doctype html>
         case 'play': player.playVideo(); break;
         case 'pause': player.pauseVideo(); break;
         case 'seek': player.seekTo(Number(d.val) || 0, true); break;
-        // BetterStremio extension: playback-speed bridge for the custom player.
+        // MyStremio extension: playback-speed bridge for the custom player.
         case 'setPlaybackRate': player.setPlaybackRate(Math.max(0.25, Math.min(3, Number(d.val) || 1))); break;
         case 'setVolume': player.setVolume(Math.max(0, Math.min(100, Number(d.val) || 0))); break;
         case 'mute': player.mute(); break;
@@ -307,7 +307,7 @@ pub struct ServerSettings {
     pub trackers_source_url: String,
 
     /// When true, torrents continue seeding after download completes.
-    /// Defaults to false in BetterStremio: paused when finished unless the
+    /// Defaults to false in MyStremio: paused when finished unless the
     /// user explicitly opts into seeding.
     #[serde(rename = "seedingEnabled", default = "default_seeding_enabled")]
     pub seeding_enabled: bool,

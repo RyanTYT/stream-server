@@ -1,4 +1,4 @@
-//! BetterStremio: cache budget trimmer.
+//! MyStremio: cache budget trimmer.
 //!
 //! Stream cache is trimmed to `settings.cacheSize` (bytes; `None` = unlimited,
 //! `0` = evict all unpinned inactive entries). Eviction is oldest-first by

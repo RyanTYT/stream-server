@@ -37,7 +37,7 @@ pub struct Engine<H: TorrentHandle> {
     /// Whether this torrent was paused by the idle seeding-disabled policy.
     /// A new playback request resumes it before making a file wanted.
     pub idle_paused: AtomicBool,
-    /// BetterStremio extension: created by the Downloads queue. Incomplete
+    /// MyStremio extension: created by the Downloads queue. Incomplete
     /// download-mode engines must never be idle-paused or auto-removed.
     pub download_mode: AtomicBool,
     /// Extension: every ffmpeg process spawned for this engine

@@ -33,7 +33,7 @@ pub struct TorrentStateInitializing {
     pub(crate) only_files: Option<Vec<usize>>,
     pub(crate) checked_bytes: AtomicU64,
     previously_errored: bool,
-    /// BetterStremio fix: only one check task may run per Initializing state.
+    /// MyStremio fix: only one check task may run per Initializing state.
     pub(crate) init_task_started: AtomicBool,
 }
 

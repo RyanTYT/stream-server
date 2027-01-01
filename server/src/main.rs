@@ -244,7 +244,7 @@ mod app {
     /// `http://127.0.0.1:11470`, and HLS playlists embed that URL for segments;
     /// without this fix every segment 404s on the official Stremio server.
     fn apply_port_override(cfg: &mut stream_server::ServerConfig) {
-        // BetterStremio extension: remote-server deployments can bind all
+        // MyStremio extension: remote-server deployments can bind all
         // interfaces (`STREAM_SERVER_HOST=0.0.0.0`) and advertise a LAN/tunnel
         // URL (`STREAM_SERVER_PUBLIC_URL=https://...`) so HLS segment URLs in
         // playlists point at an address clients can actually reach.

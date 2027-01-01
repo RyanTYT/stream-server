@@ -1,4 +1,4 @@
-//! BetterStremio extension: managed deno runtime for yt-dlp YouTube extraction.
+//! MyStremio extension: managed deno runtime for yt-dlp YouTube extraction.
 //! Locates (and, when necessary, downloads) the `deno` JavaScript runtime
 //! that yt-dlp uses to solve YouTube's JS challenges.
 //!

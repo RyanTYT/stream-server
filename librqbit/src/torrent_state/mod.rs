@@ -322,7 +322,7 @@ impl ManagedTorrent {
                     bail!("torrent is already live");
                 }
                 ManagedTorrentState::Initializing(init) => {
-                    // BetterStremio fix: start()/unpause() is called on every stream
+                    // MyStremio fix: start()/unpause() is called on every stream
                     // request, including while the torrent is still initializing.
                     // Only one check task may run per Initializing state: concurrent
                     // checks race on the storage (files.take()) and a failing

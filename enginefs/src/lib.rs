@@ -73,7 +73,7 @@ const DEFAULT_TRACKERS: &[&str] = &[
     "udp://ipv4.tracker.harry.lu:80/announce",
 ];
 
-/// BetterStremio extension: true once every byte of every file is present.
+/// MyStremio extension: true once every byte of every file is present.
 /// `is_finished` alone can stay false for completed torrents in librqbit
 /// (fetched-byte accounting includes overhead); per-file downloaded bytes are
 /// authoritative.
@@ -391,7 +391,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
                             continue;
                         }
 
-                        // BetterStremio extension: an unfinished download must
+                        // MyStremio extension: an unfinished download must
                         // survive inactive cleanup until all its files land.
                         if engine.download_mode.load(std::sync::atomic::Ordering::Relaxed) {
                             let stats = engine.handle.stats().await;
@@ -515,7 +515,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
                         if engine.handle.manages_playback_lifecycle() {
                             continue;
                         }
-                        // BetterStremio extension: keep unfinished Downloads
+                        // MyStremio extension: keep unfinished Downloads
                         // queue torrents running with no active stream.
                         if engine.download_mode.load(Ordering::Relaxed) {
                             let stats = engine.handle.stats().await;
@@ -628,7 +628,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         engine
     }
 
-    /// BetterStremio extension: mark an engine as belonging to the Downloads
+    /// MyStremio extension: mark an engine as belonging to the Downloads
     /// queue without resuming it (used when restoring server-side pins).
     pub async fn mark_download_mode(&self, info_hash: &str) -> Option<Arc<Engine<B::Handle>>> {
         let engine = self.get_engine(info_hash).await?;
@@ -641,7 +641,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         Some(engine)
     }
 
-    /// BetterStremio extension: mark an engine as a Downloads-queue job and
+    /// MyStremio extension: mark an engine as a Downloads-queue job and
     /// resume it if an idle pause (or restore) left it paused while unfinished.
     pub async fn begin_download(&self, info_hash: &str) -> Option<Arc<Engine<B::Handle>>> {
         let engine = self.mark_download_mode(info_hash).await?;
@@ -1317,7 +1317,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
                 engines.get(&info_hash).cloned()
             };
             if let Some(engine) = engine {
-                // BetterStremio extension: never idle-pause an unfinished
+                // MyStremio extension: never idle-pause an unfinished
                 // Downloads queue torrent after its stream ends.
                 if engine.download_mode.load(Ordering::Relaxed) {
                     let stats = engine.handle.stats().await;

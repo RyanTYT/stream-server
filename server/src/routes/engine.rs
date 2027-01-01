@@ -22,7 +22,7 @@ pub struct CreateEngineRequest {
     pub file_must_include: Vec<String>,
     #[serde(rename = "guessFileIdx")]
     pub guess_file_idx: Option<serde_json::Value>,
-    /// BetterStremio extension: created by the Downloads queue — pin its cache
+    /// MyStremio extension: created by the Downloads queue — pin its cache
     /// files server-side so the cache budget never evicts them.
     #[serde(default)]
     pub download: Option<bool>,
@@ -180,7 +180,7 @@ pub struct CreateMagnetRequest {
     pub file_must_include: Vec<String>,
     #[serde(rename = "guessFileIdx")]
     pub guess_file_idx: Option<serde_json::Value>,
-    /// BetterStremio extension: created by the Downloads queue — pin its cache
+    /// MyStremio extension: created by the Downloads queue — pin its cache
     /// files server-side so the cache budget never evicts them.
     #[serde(default)]
     pub download: Option<bool>,

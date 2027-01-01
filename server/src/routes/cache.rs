@@ -1,4 +1,4 @@
-//! BetterStremio extension: stream-server disk cache inspection + management.
+//! MyStremio extension: stream-server disk cache inspection + management.
 //!
 //! `/stats.json` only reports live engines. On a long-running remote server,
 //! files can remain on disk after their engine was removed (or after a restart
@@ -150,7 +150,7 @@ pub async fn pin_download(state: &AppState, info_hash: &str, name: &str) {
     let _ = save_pins(&root, &pins).await;
 }
 
-/// BetterStremio extension: restored pins mark live engines as Downloads so
+/// MyStremio extension: restored pins mark live engines as Downloads so
 /// idle cleanup does not pause/remove unfinished jobs after a server restart.
 pub async fn restore_download_modes(state: &AppState) {
     let root = state.stream_engine().download_dir.clone();

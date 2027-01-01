@@ -34,7 +34,7 @@ static CACHE: Lazy<dashmap::DashMap<String, (Instant, ResolvedStream)>> =
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/{id}", get(youtube_handler))
-        // BetterStremio extension: join the adaptive video-only + audio-only
+        // MyStremio extension: join the adaptive video-only + audio-only
         // tracks with ffmpeg into an HLS stream. WKWebView cannot play two
         // media elements in lockstep, and its AVFoundation media stack rejects
         // chunked (unknown-length) fragmented MP4 over HTTP — HLS is the one
@@ -148,7 +148,7 @@ async fn ensure_mux_job(state: &AppState, video_id: &str) -> Result<Arc<MuxJob>,
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("betterstremio-yt-mux-{video_id}-{nonce}"));
+    let dir = std::env::temp_dir().join(format!("mystremio-yt-mux-{video_id}-{nonce}"));
     std::fs::create_dir_all(&dir).map_err(|error| {
         warn!(%error, video_id, "could not create YouTube mux temp dir");
         ResolveError::Unavailable(format!("could not create mux temp dir: {error}"))
@@ -434,7 +434,7 @@ fn select_progressive(formats: &[YtFormat]) -> Option<ResolvedStream> {
     ResolvedStream::from_format(best)
 }
 
-// ── BetterStremio extension: adaptive track resolution for server-side mux ──
+// ── MyStremio extension: adaptive track resolution for server-side mux ──
 
 static ADAPTIVE_CACHE: Lazy<dashmap::DashMap<String, (Instant, AdaptiveTracks)>> =
     Lazy::new(dashmap::DashMap::new);
