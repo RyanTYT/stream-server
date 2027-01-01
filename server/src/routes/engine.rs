@@ -60,6 +60,9 @@ pub async fn create_engine(
     {
         Ok(engine) => {
             let info_hash = engine.info_hash.clone();
+            if payload.download == Some(true) {
+                state.stream_engine().begin_download(&info_hash).await;
+            }
             let stats = stats_with_guess(&engine, &file_must_include, should_guess).await;
             if payload.download == Some(true) {
                 let name = stats
@@ -151,10 +154,18 @@ pub async fn resume_engine(
         .get_engine(&info_hash.to_lowercase())
         .await
     {
-        Some(engine) => match engine.handle.resume_torrent().await {
-            Ok(()) => Json(json!({ "success": true })),
-            Err(e) => Json(json!({ "error": { "message": e.to_string() } })),
-        },
+        Some(engine) => {
+            // Explicit resume belongs to the Downloads queue: keep it exempt
+            // from idle seeding pause while unfinished.
+            state
+                .stream_engine()
+                .mark_download_mode(&info_hash.to_lowercase())
+                .await;
+            match engine.handle.resume_torrent().await {
+                Ok(()) => Json(json!({ "success": true })),
+                Err(e) => Json(json!({ "error": { "message": e.to_string() } })),
+            }
+        }
         None => Json(json!({ "error": { "message": "there is no engine with this info hash" } })),
     }
 }
@@ -209,6 +220,9 @@ pub async fn create_magnet(
     {
         Ok(engine) => {
             let info_hash = engine.info_hash.clone();
+            if payload.download == Some(true) {
+                state.stream_engine().begin_download(&info_hash).await;
+            }
             let stats = stats_with_guess(&engine, &file_must_include, should_guess).await;
             if payload.download == Some(true) {
                 let name = stats

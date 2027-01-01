@@ -150,6 +150,30 @@ pub async fn pin_download(state: &AppState, info_hash: &str, name: &str) {
     let _ = save_pins(&root, &pins).await;
 }
 
+/// BetterStremio extension: restored pins mark live engines as Downloads so
+/// idle cleanup does not pause/remove unfinished jobs after a server restart.
+pub async fn restore_download_modes(state: &AppState) {
+    let root = state.stream_engine().download_dir.clone();
+    let pins = load_pins(&root).await;
+    if pins.is_empty() {
+        return;
+    }
+    let stats = state.stream_engine().get_all_statistics().await;
+    for s in stats.values() {
+        let pinned = pins.iter().any(|p| {
+            p.info_hash
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&s.info_hash))
+                || p.name
+                    .as_deref()
+                    .is_some_and(|n| normalize_name(n) == normalize_name(&s.name))
+        });
+        if pinned {
+            state.stream_engine().mark_download_mode(&s.info_hash).await;
+        }
+    }
+}
+
 pub async fn remove_pin_for_hash(state: &AppState, info_hash: &str) {
     let root = state.stream_engine().download_dir.clone();
     let ih = info_hash.trim().to_lowercase();

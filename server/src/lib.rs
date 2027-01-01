@@ -489,6 +489,9 @@ async fn run_inner(
             .download_engine
             .set_seeding_enabled(settings.seeding_enabled);
     }
+    // BetterStremio extension: restored pinned downloads keep download-mode
+    // protection after a server restart.
+    crate::routes::cache::restore_download_modes(&state).await;
 
     let mut background_tasks = Vec::new();
     if cfg.enable_cache_cleaner {

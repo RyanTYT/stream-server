@@ -37,6 +37,9 @@ pub struct Engine<H: TorrentHandle> {
     /// Whether this torrent was paused by the idle seeding-disabled policy.
     /// A new playback request resumes it before making a file wanted.
     pub idle_paused: AtomicBool,
+    /// BetterStremio extension: created by the Downloads queue. Incomplete
+    /// download-mode engines must never be idle-paused or auto-removed.
+    pub download_mode: AtomicBool,
     /// Extension: every ffmpeg process spawned for this engine
     /// (probes, HLS transcodes), killed together when the engine is removed.
     pub child_procs: Arc<crate::process_registry::ChildRegistry>,
@@ -58,6 +61,7 @@ impl<H: TorrentHandle> Engine<H> {
                 .max_capacity(64 * 1024 * 1024) // 64MB cache per engine
                 .build(),
             idle_paused: AtomicBool::new(false),
+            download_mode: AtomicBool::new(false),
             child_procs: crate::process_registry::ChildRegistry::new(),
         }
     }

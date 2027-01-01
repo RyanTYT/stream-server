@@ -73,6 +73,21 @@ const DEFAULT_TRACKERS: &[&str] = &[
     "udp://ipv4.tracker.harry.lu:80/announce",
 ];
 
+/// BetterStremio extension: true once every byte of every file is present.
+/// `is_finished` alone can stay false for completed torrents in librqbit
+/// (fetched-byte accounting includes overhead); per-file downloaded bytes are
+/// authoritative.
+fn stats_complete(stats: &crate::backend::EngineStats) -> bool {
+    if stats.is_finished {
+        return true;
+    }
+    !stats.files.is_empty()
+        && stats
+            .files
+            .iter()
+            .all(|f| f.length == 0 || f.downloaded >= f.length)
+}
+
 pub struct BackendEngineFS<B: TorrentBackend> {
     pub backend: Arc<B>,
     engines: EngineRegistry<B::Handle>,
@@ -376,6 +391,15 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
                             continue;
                         }
 
+                        // BetterStremio extension: an unfinished download must
+                        // survive inactive cleanup until all its files land.
+                        if engine.download_mode.load(std::sync::atomic::Ordering::Relaxed) {
+                            let stats = engine.handle.stats().await;
+                            if !stats_complete(&stats) {
+                                continue;
+                            }
+                        }
+
                         let active_stream_count = {
                             let streams = active_streams_clone.read().await;
                             streams.get(hash).copied().unwrap_or(0)
@@ -491,6 +515,14 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
                         if engine.handle.manages_playback_lifecycle() {
                             continue;
                         }
+                        // BetterStremio extension: keep unfinished Downloads
+                        // queue torrents running with no active stream.
+                        if engine.download_mode.load(Ordering::Relaxed) {
+                            let stats = engine.handle.stats().await;
+                            if !stats_complete(&stats) {
+                                continue;
+                            }
+                        }
                         let hash_active = {
                             let streams = active_streams_clone.read().await;
                             streams.get(hash).copied().unwrap_or(0) > 0
@@ -594,6 +626,32 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
             engine.touch();
         }
         engine
+    }
+
+    /// BetterStremio extension: mark an engine as belonging to the Downloads
+    /// queue without resuming it (used when restoring server-side pins).
+    pub async fn mark_download_mode(&self, info_hash: &str) -> Option<Arc<Engine<B::Handle>>> {
+        let engine = self.get_engine(info_hash).await?;
+        engine
+            .download_mode
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        engine
+            .idle_paused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Some(engine)
+    }
+
+    /// BetterStremio extension: mark an engine as a Downloads-queue job and
+    /// resume it if an idle pause (or restore) left it paused while unfinished.
+    pub async fn begin_download(&self, info_hash: &str) -> Option<Arc<Engine<B::Handle>>> {
+        let engine = self.mark_download_mode(info_hash).await?;
+        let stats = engine.handle.stats().await;
+        if stats.swarm_paused && !stats_complete(&stats) {
+            if let Err(err) = engine.handle.resume_torrent().await {
+                tracing::warn!(info_hash = %info_hash, error = %err, "Failed to resume download-mode torrent");
+            }
+        }
+        Some(engine)
     }
 
     pub async fn get_or_add_engine(&self, info_hash: &str) -> Result<Arc<Engine<B::Handle>>> {
@@ -1259,6 +1317,18 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
                 engines.get(&info_hash).cloned()
             };
             if let Some(engine) = engine {
+                // BetterStremio extension: never idle-pause an unfinished
+                // Downloads queue torrent after its stream ends.
+                if engine.download_mode.load(Ordering::Relaxed) {
+                    let stats = engine.handle.stats().await;
+                    if !stats_complete(&stats) {
+                        tracing::debug!(
+                            info_hash = %info_hash,
+                            "Skipping idle pause for unfinished download-mode torrent"
+                        );
+                        return;
+                    }
+                }
                 let reader_active = engine.active_streams.load(Ordering::SeqCst) > 0;
                 if reader_active {
                     tracing::debug!(
@@ -2239,6 +2309,20 @@ mod tests {
     async fn idle_pause_skips_torrent_awaiting_metadata() {
         let (enginefs, counters) = test_enginefs_with_file_count(0);
         enginefs.seeding_enabled.store(false, Ordering::Relaxed);
+
+        enginefs
+            .schedule_torrent_pause_after(TEST_HASH.to_string(), Duration::from_millis(10))
+            .await
+            .unwrap();
+
+        assert_eq!(counters.pause_torrent.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_pause_skips_unfinished_download_mode_torrent() {
+        let (enginefs, counters) = test_enginefs();
+        enginefs.seeding_enabled.store(false, Ordering::Relaxed);
+        enginefs.mark_download_mode(TEST_HASH).await;
 
         enginefs
             .schedule_torrent_pause_after(TEST_HASH.to_string(), Duration::from_millis(10))
