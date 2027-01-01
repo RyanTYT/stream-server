@@ -723,6 +723,14 @@ pub async fn hls_session_pause(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
+    // Refresh the engine playback lease at pause time too; heartbeats keep it
+    // alive from here on while the session is parked.
+    if let Some((info_hash, file_idx)) = state.hls_sessions.target(&id).await {
+        state
+            .stream_engine()
+            .refresh_hls_playback(&info_hash, file_idx, "hls-pause")
+            .await;
+    }
     match state.hls_sessions.pause(&id).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err((status, message)) => (status, message).into_response(),
@@ -753,7 +761,20 @@ pub async fn hls_session_heartbeat(
     Path(id): Path<String>,
 ) -> Response {
     match state.hls_sessions.heartbeat(&id).await {
-        Ok(found) => Json(serde_json::json!({ "ok": true, "found": found })).into_response(),
+        Ok(true) => {
+            // The paused ffmpeg process isn't making segment requests, so a
+            // session-only heartbeat would let the enginefs playback lease
+            // expire after 5 minutes (which pauses/drops the torrent and
+            // leaves resume black). Keep the engine lease warm as well.
+            if let Some((info_hash, file_idx)) = state.hls_sessions.target(&id).await {
+                state
+                    .stream_engine()
+                    .refresh_hls_playback(&info_hash, file_idx, "hls-heartbeat")
+                    .await;
+            }
+            Json(serde_json::json!({ "ok": true, "found": true })).into_response()
+        }
+        Ok(false) => Json(serde_json::json!({ "ok": true, "found": false })).into_response(),
         Err((status, message)) => (status, message).into_response(),
     }
 }
