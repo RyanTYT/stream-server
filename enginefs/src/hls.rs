@@ -412,32 +412,11 @@ impl HlsEngine {
             ));
         }
 
-        // Collect audio streams from probe
-        let audio_streams: Vec<&VideoStream> = probe
-            .streams
-            .iter()
-            .filter(|s| s.codec_type == "audio")
-            .collect();
-
-        // Generate EXT-X-MEDIA entries for each audio track
-        let audio_group_id = "audio";
-        for (i, audio) in audio_streams.iter().enumerate() {
-            let lang = audio.lang.as_deref().unwrap_or("und");
-            let fallback_name = format!("Audio {}", i + 1);
-            let name = audio.lang.as_deref().unwrap_or(&fallback_name);
-            let is_default = if i == 0 || audio.is_default {
-                "YES"
-            } else {
-                "NO"
-            };
-            let is_autoselect = is_default;
-
-            // Use global stream index (audio.index) in URL for robustness
-            m3u.push_str(&format!(
-                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{}\",LANGUAGE=\"{}\",NAME=\"{}\",DEFAULT={},AUTOSELECT={},URI=\"{}/hlsv2/{}/{}/audio-{}.m3u8?{}\"\n",
-                audio_group_id, lang, name, is_default, is_autoselect, base_url, info_hash, file_idx, audio.index, query_str
-            ));
-        }
+        // Audio is muxed with video into each segment, so the master playlist
+        // exposes one variant playlist. Alternate audio tracks are selected via
+        // the `audio=<global stream index>` query parameter (the player gets
+        // the stream list from /hlsv2/probe and reloads HLS with it).
+        let has_audio = probe.streams.iter().any(|s| s.codec_type == "audio");
 
         // Video stream with audio group reference
         let bandwidth = if config.video_bitrate.ends_with("M") {
@@ -452,29 +431,20 @@ impl HlsEngine {
         };
 
         // High profile codecs for browser
-        let codecs = "avc1.640028,mp4a.40.2"; // High Profile Level 4.0
-
-        if !audio_streams.is_empty() {
-            let mut line = format!(
-                "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\",AUDIO=\"{}\"",
-                bandwidth, codecs, audio_group_id
-            );
-            if has_subtitles {
-                line.push_str(&format!(",SUBTITLES=\"{}\"", subs_group_id));
-            }
-            m3u.push_str(&line);
-            m3u.push('\n');
+        let codecs = if has_audio {
+            "avc1.640028,mp4a.40.2" // High Profile Level 4.0 + AAC-LC
         } else {
-            let mut line = format!(
-                "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"",
-                bandwidth, codecs
-            );
-            if has_subtitles {
-                line.push_str(&format!(",SUBTITLES=\"{}\"", subs_group_id));
-            }
-            m3u.push_str(&line);
-            m3u.push('\n');
+            "avc1.640028"
+        };
+        let mut line = format!(
+            "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"",
+            bandwidth, codecs
+        );
+        if has_subtitles {
+            line.push_str(&format!(",SUBTITLES=\"{}\"", subs_group_id));
         }
+        m3u.push_str(&line);
+        m3u.push('\n');
 
         // Video stream playlist URL
         m3u.push_str(&format!(
@@ -534,33 +504,25 @@ impl HlsEngine {
         m3u
     }
 
-    /// Transcode video-only segment for HLS V2
-    /// Implements exact logic from ebml_933.js
-    pub async fn transcode_video_segment(
+    /// Transcode one HLS segment with video and (optional) audio muxed into a
+    /// single MPEG-TS. Running one FFmpeg instance per segment keeps the two
+    /// tracks' timestamps aligned; separate video/audio processes produced
+    /// segment-start drift that WebKit rendered as A/V desync.
+    pub async fn transcode_segment(
         input_path: &str,
         start: f64,
         duration: f64,
+        audio_stream_index: Option<usize>,
         config: &TranscodeConfig,
         registry: Option<&std::sync::Arc<crate::process_registry::ChildRegistry>>,
     ) -> anyhow::Result<TranscodeProcess> {
         let mut cmd = tokio::process::Command::new("ffmpeg");
         configure_low_impact_ffmpeg(&mut cmd);
 
-        // Reduce FFmpeg verbosity
         cmd.args(["-loglevel", "warning"]);
-
-        // Input flags (Global)
-        // +discardcorrupt allows skipping corrupt frames
-        // +genpts regenerates presentation timestamps
         cmd.args(["-fflags", "+genpts+discardcorrupt"]);
-
-        // Keep the first segment responsive; the probe path already identifies the streams.
         cmd.args(["-analyzeduration", "2000000", "-probesize", "2000000"]);
 
-        // Hardware acceleration INPUT flags (MUST be before -i)
-        // Disable hardware decoding only for native QSV decoding on high-bit-depth streams,
-        // as it is prone to driver and format compatibility crashes on Windows.
-        // Other methods like d3d11va, cuda, and vaapi are fully compatible and performant.
         let use_hw_decoding = if let Some(ref hw) = config.hwaccel {
             if hw.is_hardware() && config.is_high_bit_depth {
                 hw.hwaccel.as_deref() != Some("qsv")
@@ -580,46 +542,32 @@ impl HlsEngine {
             }
         }
 
-        // HYBRID SEEKING APPROACH:
-        // 1. Fast input seek to get close (keyframe before target)
-        // 2. Output seek to precise position (ensures proper frame decoding)
-        // This is much faster than pure output seeking for later segments
-        let input_seek_offset = 10.0; // Seek to 10s before target for safety margin
-        let input_seek = (start - input_seek_offset).max(0.0);
-        let output_seek = start - input_seek;
-
-        // Input seeking (fast, coarse) - BEFORE -i
-        if input_seek > 0.0 {
-            cmd.arg("-ss").arg(format!("{:.3}", input_seek));
+        // Accurate input seek + -copyts preserves the source timestamps for
+        // both tracks, and -to cuts on an absolute timeline boundary so all
+        // segments share one continuous (source) clock.
+        if start > 0.0 {
+            cmd.arg("-ss").arg(format!("{:.3}", start));
         }
-
         cmd.arg("-i").arg(input_path);
-
-        // Output seeking (accurate, slower) - AFTER -i
-        // This decodes from the input seek point and discards until exact target
-        if output_seek > 0.0 {
-            cmd.arg("-ss").arg(format!("{:.3}", output_seek));
-        }
-
-        // Output timestamp offset - sets segment timestamps correctly
-        cmd.arg("-output_ts_offset").arg(format!("{:.3}", start));
-
-        // Duration limit (CRITICAL: prevent transcoding entire file)
-        cmd.arg("-t").arg(format!("{:.3}", duration));
+        let end = format!("{:.3}", start + duration);
+        cmd.args(["-copyts", "-to", &end]);
 
         let threads = video_thread_count(config);
         cmd.args(["-threads", &threads]);
 
-        // Metadata cleanup
         cmd.args(["-max_muxing_queue_size", "2048"]);
         cmd.args(["-ignore_unknown"]);
         cmd.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
         cmd.args(["-map", "-0:d?", "-map", "-0:t?"]);
 
-        // Output mapping: video only
-        cmd.args(["-map", "0:v:0", "-an", "-sn"]);
+        cmd.args(["-map", "0:v:0"]);
+        if let Some(audio_idx) = audio_stream_index {
+            cmd.arg("-map").arg(format!("0:{}", audio_idx));
+            cmd.args(["-sn"]);
+        } else {
+            cmd.args(["-an", "-sn"]);
+        }
 
-        // Video encoding: use hardware acceleration if configured, else software fallback
         let is_hw_encoder = config
             .hwaccel
             .as_ref()
@@ -627,15 +575,10 @@ impl HlsEngine {
             .unwrap_or(false);
 
         if let Some(ref hw) = config.hwaccel {
-            // Encoder (hwaccel flags already added before -i)
             cmd.args(["-c:v", &hw.encoder]);
-
-            // Encoder-specific extra args (preset, rc, etc.)
             for arg in &hw.extra_args {
                 cmd.arg(arg);
             }
-
-            // For software encoders, add video filter and profile settings
             if !hw.is_hardware() {
                 let pix_fmt = hw.pix_fmt.as_deref().unwrap_or("yuv420p");
                 let filter = software_video_filter(pix_fmt);
@@ -644,19 +587,15 @@ impl HlsEngine {
                 tracing::info!(
                     threads = %threads,
                     filter = %filter,
-                    "Configured low-impact software HLS video transcode"
+                    "Configured low-impact software HLS muxed transcode"
                 );
-            } else {
-                // Hardware encoder: force a compatible 8-bit format for high bit depth inputs
-                if config.is_high_bit_depth {
-                    let pix_fmt = hw.pix_fmt.as_deref().unwrap_or("nv12");
-                    cmd.arg("-pix_fmt").arg(pix_fmt);
-                } else if let Some(ref pix_fmt) = hw.pix_fmt {
-                    cmd.arg("-pix_fmt").arg(pix_fmt);
-                }
+            } else if config.is_high_bit_depth {
+                let pix_fmt = hw.pix_fmt.as_deref().unwrap_or("nv12");
+                cmd.arg("-pix_fmt").arg(pix_fmt);
+            } else if let Some(ref pix_fmt) = hw.pix_fmt {
+                cmd.arg("-pix_fmt").arg(pix_fmt);
             }
         } else {
-            // Default software encoding fallback
             let filter = software_video_filter("yuv420p");
             cmd.arg("-vf").arg(&filter);
             cmd.args([
@@ -674,19 +613,16 @@ impl HlsEngine {
             tracing::info!(
                 threads = %threads,
                 filter = %filter,
-                "Configured low-impact software HLS video transcode"
+                "Configured low-impact software HLS muxed transcode"
             );
         }
 
-        // Fixed GOP for HLS V2 segment alignment
-        // Note: sc_threshold only works with software encoders
         let gop = config.gop_frames.to_string();
         if !is_hw_encoder {
             cmd.args(["-sc_threshold", "0"]);
         }
         cmd.args(["-g", &gop, "-keyint_min", &gop]);
 
-        // Bitrate control (can be scaled here if needed, sticking to config for now)
         let video_bitrate_num = config
             .video_bitrate
             .trim_end_matches('M')
@@ -697,35 +633,46 @@ impl HlsEngine {
         cmd.args(["-maxrate", &format!("{}", video_bitrate_num * 1_000_000)]);
         cmd.args(["-bufsize", &format!("{}", bufsize * 1_000_000)]);
 
-        // Output format: MPEG-TS for HLS with copyts to preserve timestamps
+        if audio_stream_index.is_some() {
+            // Do NOT reset audio timestamps with first_pts=0/apad here: that
+            // shifted audio independently of the video track. async=1 keeps
+            // source timestamps and resamples any small encoder-delay gap.
+            cmd.args([
+                "-c:a",
+                "aac",
+                "-af",
+                "aresample=async=1",
+                "-ac",
+                "2",
+                "-b:a",
+                &config.audio_bitrate,
+            ]);
+        }
+
         cmd.args(["-mpegts_copyts", "1", "-f", "mpegts", "pipe:1"]);
 
-        tracing::debug!("FFmpeg video command (HLS V2): {:?}", cmd);
+        tracing::debug!("FFmpeg muxed segment command (HLS V2): {:?}", cmd);
 
         #[allow(clippy::zombie_processes)]
         let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("Failed to spawn ffmpeg for video segment: {:?}", cmd))?;
+            .with_context(|| format!("Failed to spawn ffmpeg for segment: {:?}", cmd))?;
 
-        // Spawn a task to log stderr in background (for debugging)
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut reader = tokio::io::BufReader::new(stderr);
+                let mut reader = BufReader::new(stderr);
                 let mut line = String::new();
                 while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
                     if !line.trim().is_empty() {
-                        tracing::warn!("FFmpeg video stderr: {}", line.trim());
+                        tracing::warn!("FFmpeg segment stderr: {}", line.trim());
                     }
                     line.clear();
                 }
             });
         }
 
-        // Extension: register with the engine so engine removal
-        // kills this transcoder too (client may outlive the engine).
         let owned_registry;
         let registry = match registry {
             Some(r) => r,
@@ -739,118 +686,6 @@ impl HlsEngine {
         Ok(TranscodeProcess { inner: child })
     }
 
-    /// Transcode audio-only segment for HLS V2
-    /// Implements exact logic from ebml_933.js
-    pub async fn transcode_audio_segment(
-        input_path: &str,
-        start: f64,
-        duration: f64,
-        audio_stream_index: usize,
-        config: &TranscodeConfig,
-        registry: Option<&std::sync::Arc<crate::process_registry::ChildRegistry>>,
-    ) -> anyhow::Result<TranscodeProcess> {
-        let mut cmd = tokio::process::Command::new("ffmpeg");
-        configure_low_impact_ffmpeg(&mut cmd);
-
-        cmd.args(["-loglevel", "warning"]);
-
-        // Input flags (Global) - match video transcoding approach
-        cmd.args(["-fflags", "+genpts+discardcorrupt"]);
-
-        // Audio segments need only a small startup budget once the stream is identified.
-        cmd.args(["-analyzeduration", "1000000", "-probesize", "1000000"]);
-
-        // HYBRID SEEKING APPROACH (same as video):
-        // 1. Fast input seek to get close
-        // 2. Output seek to precise position
-        let input_seek_offset = 10.0;
-        let input_seek = (start - input_seek_offset).max(0.0);
-        let output_seek = start - input_seek;
-
-        // Input seeking (fast, coarse) - BEFORE -i
-        if input_seek > 0.0 {
-            cmd.arg("-ss").arg(format!("{:.3}", input_seek));
-        }
-
-        cmd.arg("-i").arg(input_path);
-
-        // Output seeking (accurate) - AFTER -i
-        if output_seek > 0.0 {
-            cmd.arg("-ss").arg(format!("{:.3}", output_seek));
-        }
-
-        // Output timestamp offset - REQUIRED to match video timestamps
-        cmd.arg("-output_ts_offset").arg(format!("{:.3}", start));
-
-        cmd.args(["-threads", "1"]);
-
-        // Duration limit (CRITICAL)
-        cmd.arg("-t").arg(format!("{:.3}", duration));
-
-        // Metadata cleanup
-        cmd.args(["-max_muxing_queue_size", "2048"]);
-        cmd.args(["-ignore_unknown"]);
-        cmd.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
-        cmd.args(["-map", "-0:d?", "-map", "-0:t?"]);
-
-        // Output mapping: specific audio track by GLOBAL index
-        // Use 0:{index} to be precise, instead of a:{index} which is relative to audio streams
-        cmd.arg("-map").arg(format!("0:{}", audio_stream_index));
-        cmd.args(["-vn", "-sn"]);
-
-        // Audio encoding HLS V2: resample to keep segment timestamps monotonic,
-        // then pad short segments to avoid client-side under-runs.
-        cmd.args([
-            "-c:a",
-            "aac",
-            "-af",
-            "aresample=async=1:first_pts=0,apad",
-            "-ac",
-            "2",
-            "-b:a",
-            &config.audio_bitrate,
-        ]);
-
-        // Output format: MPEG-TS for HLS
-        cmd.args(["-mpegts_copyts", "1", "-f", "mpegts", "pipe:1"]);
-
-        tracing::debug!("FFmpeg audio command (HLS V2): {:?}", cmd);
-
-        #[allow(clippy::zombie_processes)]
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("Failed to spawn ffmpeg for audio segment: {:?}", cmd))?;
-
-        if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut reader = tokio::io::BufReader::new(stderr);
-                let mut line = String::new();
-                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                    if !line.trim().is_empty() {
-                        tracing::warn!("FFmpeg audio stderr: {}", line.trim());
-                    }
-                    line.clear();
-                }
-            });
-        }
-
-        // Extension: register with the engine so engine removal
-        // kills this transcoder too (client may outlive the engine).
-        let owned_registry;
-        let registry = match registry {
-            Some(r) => r,
-            None => {
-                owned_registry = crate::process_registry::ChildRegistry::new();
-                &owned_registry
-            }
-        };
-        let child = registry.track(child, true).await;
-
-        Ok(TranscodeProcess { inner: child })
-    }
 }
 
 fn configure_low_impact_ffmpeg(_cmd: &mut Command) {
@@ -966,5 +801,51 @@ mod tests {
         assert!(video_stream(Some("Main 10"), None).is_high_bit_depth_video());
         assert!(video_stream(None, Some("p010le")).is_high_bit_depth_video());
         assert!(!video_stream(Some("High"), Some("yuv420p")).is_high_bit_depth_video());
+    }
+
+    fn probe_with_audio() -> ProbeResult {
+        let mut audio = video_stream(None, None);
+        audio.index = 1;
+        audio.codec_type = "audio".to_string();
+        audio.codec_name = "aac".to_string();
+        audio.width = None;
+        audio.height = None;
+        audio.channels = Some(2);
+        audio.fps = None;
+        audio.lang = Some("eng".to_string());
+        ProbeResult {
+            duration: 10.0,
+            container: "matroska".to_string(),
+            streams: vec![video_stream(None, None), audio],
+        }
+    }
+
+    #[test]
+    fn master_playlist_muxes_audio_without_alternate_audio_group() {
+        let playlist = HlsEngine::get_master_playlist(
+            &probe_with_audio(),
+            "a".repeat(40).as_str(),
+            0,
+            "http://127.0.0.1:11470",
+            "",
+            &[],
+        );
+        assert!(!playlist.contains("TYPE=AUDIO"));
+        assert!(!playlist.contains("AUDIO=\""));
+        assert!(playlist.contains("CODECS=\"avc1.640028,mp4a.40.2\""));
+        assert!(playlist.contains("/stream-0.m3u8?"));
+    }
+
+    #[test]
+    fn stream_playlist_segments_carry_audio_query() {
+        let playlist = HlsEngine::get_stream_playlist(
+            &probe_with_audio(),
+            0,
+            "http://127.0.0.1:11470/hlsv2/aa/0/",
+            None,
+            "audio=1",
+        );
+        assert!(playlist.lines().any(|l| l.ends_with("0.ts?audio=1")));
+        assert!(playlist.lines().any(|l| l.ends_with("2.ts?audio=1")));
     }
 }

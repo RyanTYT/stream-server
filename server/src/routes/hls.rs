@@ -432,13 +432,24 @@ async fn get_stream_playlist(
         .into_response()
 }
 
+fn query_audio_index(raw_query: Option<&str>) -> Option<usize> {
+    let query = raw_query?;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "audio" {
+            return value.parse::<usize>().ok();
+        }
+    }
+    None
+}
+
 async fn get_segment(
     State(state): State<AppState>,
     _headers: axum::http::HeaderMap,
     info_hash: String,
     file_idx: usize,
     segment: String,
-    _raw_query: Option<String>,
+    raw_query: Option<String>,
 ) -> Response {
     let request_start = std::time::Instant::now();
     let engine = match state.stream_engine().get_or_add_engine(&info_hash).await {
@@ -526,75 +537,78 @@ async fn get_segment(
         transcode_profile.as_deref(),
     );
     config.is_high_bit_depth = probe.has_high_bit_depth_video();
-    // Dispatch to video or audio transcoding based on segment type
-    let mut child = if let Some(audio_idx) = audio_track_idx {
-        // Audio-only segment
-        tracing::debug!(
-            "Transcoding audio segment: track={}, segment={}, start={:.2}s, input={}",
-            audio_idx,
-            seg_index,
-            start,
-            transcode_input_path
-        );
-        match enginefs::hls::HlsEngine::transcode_audio_segment(
-            &transcode_input_path,
-            start,
-            duration,
-            audio_idx,
-            &config,
-            Some(&engine.child_procs),
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        }
+    // Select the audio track to mux with video. Priority:
+    // 1. explicit `?audio=<global stream index>` from the player's track menu
+    // 2. legacy `audio-{idx}-{n}.ts` filename
+    // 3. the first audio stream in the probe result (master default)
+    let has_audio = probe.streams.iter().any(|s| s.codec_type == "audio");
+    let default_audio_idx = probe
+        .streams
+        .iter()
+        .find(|s| s.codec_type == "audio")
+        .map(|s| s.index);
+    let requested_audio_idx =
+        query_audio_index(raw_query.as_deref()).or(audio_track_idx);
+    let audio_stream_index = if has_audio {
+        requested_audio_idx
+            .filter(|idx| {
+                probe
+                    .streams
+                    .iter()
+                    .any(|s| s.codec_type == "audio" && s.index == *idx)
+            })
+            .or(default_audio_idx)
     } else {
-        // Video-only segment
-        tracing::debug!(
-            "Transcoding video segment: segment={}, start={:.2}s",
-            seg_index,
-            start
-        );
+        None
+    };
 
-        match enginefs::hls::HlsEngine::transcode_video_segment(
-            &transcode_input_path,
-            start,
-            duration,
-            &config,
-            Some(&engine.child_procs),
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                if config.uses_hardware_encoder() {
-                    tracing::warn!(error = %e, "Hardware transcoding spawn failed, falling back to software");
-                    config.force_software_encoder("hardware spawn failed");
-                    match enginefs::hls::HlsEngine::transcode_video_segment(
-                        &transcode_input_path,
-                        start,
-                        duration,
-                        &config,
-                        Some(&engine.child_procs),
-                    )
-                    .await
-                    {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                                .into_response();
-                        }
+    tracing::debug!(
+        "Transcoding muxed segment: segment={}, start={:.2}s, audio={:?}, input={}",
+        seg_index,
+        start,
+        audio_stream_index,
+        transcode_input_path
+    );
+
+    let mut child = match enginefs::hls::HlsEngine::transcode_segment(
+        &transcode_input_path,
+        start,
+        duration,
+        audio_stream_index,
+        &config,
+        Some(&engine.child_procs),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            if config.uses_hardware_encoder() {
+                tracing::warn!(error = %e, "Hardware transcoding spawn failed, falling back to software");
+                config.force_software_encoder("hardware spawn failed");
+                match enginefs::hls::HlsEngine::transcode_segment(
+                    &transcode_input_path,
+                    start,
+                    duration,
+                    audio_stream_index,
+                    &config,
+                    Some(&engine.child_procs),
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                            .into_response();
                     }
-                } else {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
                 }
+            } else {
+                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
             }
         }
     };
 
-    // If using hardware encoder, verify the process did not crash immediately during startup
-    if audio_track_idx.is_none() && config.uses_hardware_encoder() {
+    // If using a hardware encoder, verify the process did not crash immediately during startup
+    if config.uses_hardware_encoder() {
         let mut startup_failed = false;
         for _ in 0..10 {
             match child.inner.try_wait().await {
@@ -617,10 +631,11 @@ async fn get_segment(
         if startup_failed {
             tracing::warn!("Hardware transcoding crashed on startup, retrying with software");
             config.force_software_encoder("hardware process crashed on startup");
-            child = match enginefs::hls::HlsEngine::transcode_video_segment(
+            child = match enginefs::hls::HlsEngine::transcode_segment(
                 &transcode_input_path,
                 start,
                 duration,
+                audio_stream_index,
                 &config,
                 Some(&engine.child_procs),
             )
@@ -1039,5 +1054,20 @@ fn hls_v2_segment_alias(resource: &str) -> Option<String> {
         Some(segment.to_string())
     } else {
         None
+    }
+}
+
+
+#[cfg(test)]
+mod audio_query_tests {
+    use super::query_audio_index;
+
+    #[test]
+    fn parses_audio_stream_index_from_query() {
+        assert_eq!(query_audio_index(Some("audio=1")), Some(1));
+        assert_eq!(query_audio_index(Some("foo=bar&audio=2&x=3")), Some(2));
+        assert_eq!(query_audio_index(Some("audio=abc")), None);
+        assert_eq!(query_audio_index(Some("")), None);
+        assert_eq!(query_audio_index(None), None);
     }
 }
