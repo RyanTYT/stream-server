@@ -521,7 +521,14 @@ impl HlsEngine {
         segment_duration: f64,
         registry: Option<&std::sync::Arc<crate::process_registry::ChildRegistry>>,
     ) -> anyhow::Result<TranscodeProcess> {
-        let mut cmd = build_transcode_command(input_path, start, None, audio_stream_index, config);
+        let mut cmd = build_transcode_command(
+            input_path,
+            start,
+            None,
+            audio_stream_index,
+            config,
+            true,
+        );
         let force_key_frames = format!("expr:gte(t,n_forced*{:.3})", segment_duration);
         cmd.args(["-force_key_frames", &force_key_frames]);
         cmd.args([
@@ -542,6 +549,8 @@ impl HlsEngine {
             input = %input_path,
             start = start,
             audio = ?audio_stream_index,
+            encoder = %config.hwaccel.as_ref().map(|h| h.name()).unwrap_or("default"),
+            hardware = config.uses_hardware_encoder(),
             pattern = %output_pattern,
             "Starting continuous HLS segmenter"
         );
@@ -596,6 +605,7 @@ impl HlsEngine {
             Some(duration),
             audio_stream_index,
             config,
+            false,
         );
 
         cmd.args(["-mpegts_copyts", "1", "-f", "mpegts", "pipe:1"]);
@@ -643,6 +653,7 @@ fn build_transcode_command(
     duration: Option<f64>,
     audio_stream_index: Option<usize>,
     config: &TranscodeConfig,
+    realtime: bool,
 ) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new("ffmpeg");
         configure_low_impact_ffmpeg(&mut cmd);
@@ -673,8 +684,21 @@ fn build_transcode_command(
         // Accurate input seek + -copyts preserves the source timestamps for
         // both tracks, and -to cuts on an absolute timeline boundary so all
         // segments share one continuous (source) clock.
+        if let Some(ref hw) = config.hwaccel {
+            if hw.encoder == "h264_vaapi" {
+                if let Some(ref device) = hw.device {
+                    cmd.arg("-vaapi_device").arg(device);
+                }
+            }
+        }
         if start > 0.0 {
             cmd.arg("-ss").arg(format!("{:.3}", start));
+        }
+        if realtime {
+            // Pace the continuous segmenter at ~1x source speed so it cannot
+            // race ahead of playback (unbounded CPU and pruning of segments the
+            // player has not requested yet).
+            cmd.arg("-re");
         }
         cmd.arg("-i").arg(input_path);
         cmd.arg("-copyts");
@@ -719,6 +743,11 @@ fn build_transcode_command(
                     threads = %threads,
                     filter = %filter,
                     "Configured low-impact software HLS muxed transcode"
+                );
+            } else if hw.encoder == "h264_vaapi" {
+                // VAAPI encoders need frames uploaded to the hardware device.
+                cmd.arg("-vf").arg(
+                    "scale=w='min(1920,iw)':h=-2:flags=fast_bilinear,format=nv12,hwupload",
                 );
             } else if config.is_high_bit_depth {
                 let pix_fmt = hw.pix_fmt.as_deref().unwrap_or("nv12");
@@ -928,6 +957,39 @@ mod tests {
         assert!(!playlist.contains("AUDIO=\""));
         assert!(playlist.contains("CODECS=\"avc1.640028,mp4a.40.2\""));
         assert!(playlist.contains("/stream-0.m3u8?"));
+    }
+
+    #[test]
+    fn continuous_segmenter_command_uses_realtime_pacing_and_vaapi_upload() {
+        let config = TranscodeConfig {
+            hwaccel: Some(HwAccelConfig::vaapi()),
+            ..TranscodeConfig::default()
+        };
+        let cmd = build_transcode_command("/tmp/in.mkv", 0.0, None, Some(1), &config, true);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let re = args.iter().position(|a| a == "-re").expect("-re missing");
+        let input = args.iter().position(|a| a == "-i").expect("-i missing");
+        assert!(re < input, "-re must precede -i");
+        assert!(args.iter().any(|a| a == "-vaapi_device"));
+        let vf = args.iter().position(|a| a == "-vf").expect("-vf missing");
+        assert!(args[vf + 1].contains("hwupload"));
+        assert!(!args[vf + 1].contains("yuv420p"));
+    }
+
+    #[test]
+    fn single_segment_command_has_no_realtime_pacing() {
+        let config = TranscodeConfig::default();
+        let cmd = build_transcode_command("/tmp/in.mkv", 4.0, Some(4.0), Some(1), &config, false);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|a| a == "-re"));
     }
 
     #[test]

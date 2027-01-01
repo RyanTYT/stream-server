@@ -873,27 +873,71 @@ async fn probe_hwaccel_uncached() -> Vec<String> {
 
 async fn verify_h264_encoder(encoder: &str) -> bool {
     let mut cmd = tokio::process::Command::new("ffmpeg");
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=64x64:rate=1:duration=1",
-        "-frames:v",
-        "1",
-        "-an",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:v",
-        encoder,
-        "-f",
-        "null",
-        "-",
-    ]);
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    match encoder {
+        "h264_vaapi" => {
+            let device = enginefs::hwaccel::vaapi_device();
+            cmd.args(["-vaapi_device", &device]);
+            cmd.args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x128:rate=10:duration=1",
+                "-vf",
+                "format=nv12,hwupload",
+                "-frames:v",
+                "10",
+                "-an",
+                "-c:v",
+                "h264_vaapi",
+                "-f",
+                "null",
+                "-",
+            ]);
+        }
+        "h264_qsv" => {
+            cmd.args([
+                "-init_hw_device",
+                "qsv=hw",
+                "-filter_hw_device",
+                "hw",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x128:rate=10:duration=1",
+                "-vf",
+                "format=nv12,hwupload=extra_hw_frames=64",
+                "-frames:v",
+                "10",
+                "-an",
+                "-c:v",
+                "h264_qsv",
+                "-f",
+                "null",
+                "-",
+            ]);
+        }
+        _ => {
+            cmd.args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=1:duration=1",
+                "-frames:v",
+                "1",
+                "-an",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                encoder,
+                "-f",
+                "null",
+                "-",
+            ]);
+        }
+    }
 
-    let output = match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await {
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(err)) => {
             tracing::debug!(encoder, error = %err, "hardware encoder verification failed to spawn");

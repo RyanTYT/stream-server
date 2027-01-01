@@ -37,6 +37,9 @@ struct SessionState {
     last_requested: Option<usize>,
     last_exit: Option<std::process::ExitStatus>,
     last_activity: Instant,
+    /// Segments below this index have been pruned; requesting one requires a
+    /// respawn instead of waiting for the segmenter to encode forward to it.
+    pruned_before: usize,
 }
 
 struct Session {
@@ -91,10 +94,6 @@ impl HlsSessionManager {
             return Err((StatusCode::BAD_REQUEST, "Invalid session id".into()));
         }
         let session = self.get_or_create(&req.session_id).await?;
-        let dir = {
-            let st = session.state.lock().await;
-            st.dir.clone()
-        };
         let deadline = Instant::now() + SEGMENT_TIMEOUT;
         let mut first_iteration = true;
         let mut forward_jump = false;
@@ -128,15 +127,21 @@ impl HlsSessionManager {
                     let params_changed = st.spawned_from.is_some()
                         && (st.audio_stream_index != req.audio_stream_index
                             || st.input_path.as_deref() != Some(req.input_path.as_str()));
+                    let was_pruned = req.seg_index < st.pruned_before;
                     if st.process.is_some() {
                         let started = st.spawned_from.unwrap_or(req.seg_index);
-                        if params_changed || req.seg_index < started || forward_jump {
+                        if params_changed
+                            || req.seg_index < started
+                            || forward_jump
+                            || was_pruned
+                        {
                             spawn_at(&mut st, &req, params_changed, true).await?;
                             forward_jump = false;
                         }
                     } else if params_changed
                         || st.spawned_from.is_none()
                         || st.spawned_from != Some(req.seg_index)
+                        || was_pruned
                     {
                         spawn_at(&mut st, &req, params_changed, true).await?;
                         forward_jump = false;
@@ -173,7 +178,7 @@ impl HlsSessionManager {
             }
 
             if let Some(bytes) = ready {
-                self.prune_segments(&req.session_id, &dir).await;
+                self.prune_segments(&req.session_id, req.seg_index).await;
                 return Ok(bytes);
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -290,6 +295,7 @@ impl HlsSessionManager {
                 last_requested: None,
                 last_exit: None,
                 last_activity: Instant::now(),
+                pruned_before: 0,
             }),
         });
         sessions.insert(id.to_string(), session.clone());
@@ -332,20 +338,24 @@ impl HlsSessionManager {
         }
     }
 
-    async fn prune_segments(&self, id: &str, dir: &Path) {
-        let max = match max_segment_index(dir).await {
-            Some(max) => max,
-            None => return,
-        };
-        let cutoff = max.saturating_sub(RETAIN_BEHIND);
-        if cutoff == 0 {
-            return;
-        }
+    async fn prune_segments(&self, id: &str, current_segment: usize) {
         let Some(session) = self.find(id).await else {
             return;
         };
-        let _st = session.state.lock().await;
-        for idx in 0..cutoff {
+        let mut st = session.state.lock().await;
+        // Retain only segments behind the *requested* segment. Pruning relative
+        // to the encoder's furthest written file deleted the requested segment
+        // itself whenever the encoder ran >RETAIN_BEHIND segments ahead, causing
+        // an infinite respawn/wait loop.
+        let cutoff = current_segment.saturating_sub(RETAIN_BEHIND);
+        if cutoff <= st.pruned_before {
+            return;
+        }
+        let from = st.pruned_before;
+        let dir = st.dir.clone();
+        st.pruned_before = cutoff;
+        drop(st);
+        for idx in from..cutoff {
             let _ = tokio::fs::remove_file(dir.join(format!("seg-{}.ts", idx))).await;
         }
     }
@@ -418,6 +428,7 @@ async fn spawn_at(
     } else {
         remove_files_from(&st.dir, req.seg_index).await;
     }
+    st.pruned_before = 0;
 
     let mut config = req.config.clone();
     if st.force_software {
@@ -526,14 +537,72 @@ async fn remove_files_from(dir: &Path, from_index: usize) {
     }
 }
 
-async fn max_segment_index(dir: &Path) -> Option<usize> {
-    let mut rd = tokio::fs::read_dir(dir).await.ok()?;
-    let mut max: Option<usize> = None;
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(idx) = parse_segment_filename(&name) {
-            max = Some(max.map_or(idx, |m| m.max(idx)));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session(dir: PathBuf) -> Session {
+        Session {
+            state: Mutex::new(SessionState {
+                dir,
+                process: None,
+                pid: None,
+                spawned_from: None,
+                audio_stream_index: None,
+                input_path: None,
+                paused: false,
+                stopped: false,
+                force_software: false,
+                failures: 0,
+                last_requested: None,
+                last_exit: None,
+                last_activity: Instant::now(),
+                pruned_before: 0,
+            }),
         }
     }
-    max
+
+    #[tokio::test]
+    async fn prune_uses_requested_segment_not_encoder_ahead() {
+        let id = "test-prune-session";
+        let dir = std::env::temp_dir().join(format!("mystremio-prune-test-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        for idx in 0..=140 {
+            tokio::fs::write(dir.join(format!("seg-{}.ts", idx)), b"x")
+                .await
+                .unwrap();
+        }
+        let manager = HlsSessionManager {
+            sessions: Mutex::new(HashMap::new()),
+            root: dir.clone(),
+        };
+        manager
+            .sessions
+            .lock()
+            .await
+            .insert(id.to_string(), Arc::new(test_session(dir.clone())));
+
+        // Encoder is 40 segments ahead of playback (seg-140 exists), but the
+        // player asks for seg-100: only 0..76 may be pruned, seg-100 must stay.
+        manager.prune_segments(id, 100).await;
+        assert!(!dir.join("seg-0.ts").exists());
+        assert!(!dir.join("seg-75.ts").exists());
+        assert!(dir.join("seg-76.ts").exists());
+        assert!(dir.join("seg-100.ts").exists());
+        assert!(dir.join("seg-140.ts").exists());
+        assert_eq!(manager.sessions.lock().await[id].state.lock().await.pruned_before, 76);
+
+        // A backward request below the pruned watermark is not deleted further.
+        manager.prune_segments(id, 50).await;
+        assert!(dir.join("seg-100.ts").exists());
+
+        // Once playback progresses, older segments are pruned incrementally.
+        manager.prune_segments(id, 130).await;
+        assert!(!dir.join("seg-100.ts").exists());
+        assert!(dir.join("seg-106.ts").exists());
+        assert!(dir.join("seg-140.ts").exists());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }

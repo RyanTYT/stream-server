@@ -175,15 +175,17 @@ impl HwAccelConfig {
         if encoder_verified(available, "nvenc") {
             tracing::info!("Auto-selected NVENC hardware encoder");
             Self::nvenc()
-        } else if encoder_verified(available, "qsv") {
-            tracing::info!("Auto-selected Intel QSV hardware encoder");
-            Self::qsv()
         } else if encoder_verified(available, "videotoolbox") {
             tracing::info!("Auto-selected VideoToolbox hardware encoder");
             Self::videotoolbox()
         } else if encoder_verified(available, "vaapi") {
+            // Prefer VAAPI over QSV on Linux: VAAPI works across Intel and AMD
+            // iGPUs and has a simpler upload path than QSV.
             tracing::info!("Auto-selected VAAPI hardware encoder");
             Self::vaapi()
+        } else if encoder_verified(available, "qsv") {
+            tracing::info!("Auto-selected Intel QSV hardware encoder");
+            Self::qsv()
         } else if encoder_verified(available, "v4l2m2m") {
             tracing::info!("Auto-selected V4L2M2M hardware encoder");
             Self::v4l2m2m()
@@ -236,11 +238,13 @@ impl HwAccelConfig {
 
     /// VAAPI encoder (Linux - Intel/AMD)
     pub fn vaapi() -> Self {
+        let device = vaapi_device();
         Self {
             encoder: "h264_vaapi".into(),
             hwaccel: Some("vaapi".into()),
-            device: Some("/dev/dri/renderD128".into()),
-            extra_args: vec!["-vaapi_device".into(), "/dev/dri/renderD128".into()],
+            device: Some(device),
+            // -vaapi_device is added before -i by the transcode command builder.
+            extra_args: vec![],
             pix_fmt: None, // VAAPI handles format internally
         }
     }
@@ -299,6 +303,33 @@ impl HwAccelConfig {
     }
 }
 
+/// Pick the DRM render node for VAAPI. Preference: VAAPI_DEVICE env var, then
+/// the first /dev/dri/renderD* node, then the conventional renderD128.
+pub fn vaapi_device() -> String {
+    if let Ok(path) = std::env::var("VAAPI_DEVICE") {
+        let path = path.trim();
+        if !path.is_empty() {
+            return path.to_string();
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+        let mut nodes: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("renderD"))
+            })
+            .collect();
+        nodes.sort();
+        if let Some(node) = nodes.into_iter().next() {
+            return node.to_string_lossy().into_owned();
+        }
+    }
+    "/dev/dri/renderD128".into()
+}
+
 fn encoder_verified(available: &[String], encoder: &str) -> bool {
     available.iter().any(|name| {
         let normalized = name.to_ascii_lowercase();
@@ -339,6 +370,15 @@ mod tests {
         let available = vec!["nvenc".to_string()];
         let config = HwAccelConfig::from_transcode_profile(&available, Some("hw:nvenc"));
         assert_eq!(config.encoder, "h264_nvenc");
+    }
+
+    #[test]
+    fn test_auto_select_prefers_vaapi_over_qsv() {
+        let available = vec!["qsv:verified".to_string(), "vaapi:verified".to_string()];
+        let config = HwAccelConfig::from_transcode_profile(&available, None);
+        assert_eq!(config.encoder, "h264_vaapi");
+        assert!(config.device.is_some());
+        assert!(config.extra_args.is_empty());
     }
 
     #[test]
