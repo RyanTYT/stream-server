@@ -632,8 +632,14 @@ async fn spawn_at(
     st.spawned_from = Some(req.seg_index);
     st.audio_stream_index = req.audio_stream_index;
     st.input_path = Some(req.input_path.clone());
-    st.info_hash = Some(req.info_hash.clone());
-    st.file_idx = Some(req.file_idx);
+    // MyStremio extension: local-file playback sessions have no torrent engine.
+    if req.info_hash.is_empty() {
+        st.info_hash = None;
+        st.file_idx = None;
+    } else {
+        st.info_hash = Some(req.info_hash.clone());
+        st.file_idx = Some(req.file_idx);
+    }
     Ok(())
 }
 

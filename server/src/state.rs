@@ -25,6 +25,8 @@ pub struct AppState {
     pub nzb_sessions: Arc<dashmap::DashMap<String, crate::archives::nzb::session::NzbSession>>,
     pub devices: Arc<RwLock<Vec<crate::ssdp::Device>>>,
     pub hls_sessions: Arc<crate::hls_sessions::HlsSessionManager>,
+    /// MyStremio extension: ffmpeg registry for direct local-file HLS playback.
+    pub local_hls_procs: Arc<enginefs::process_registry::ChildRegistry>,
 }
 
 impl AppState {
@@ -105,6 +107,7 @@ impl AppState {
             nzb_sessions: Arc::new(dashmap::DashMap::new()),
             devices: Arc::new(RwLock::new(Vec::new())),
             hls_sessions: crate::hls_sessions::HlsSessionManager::new(),
+            local_hls_procs: enginefs::process_registry::ChildRegistry::new(),
         }
     }
 

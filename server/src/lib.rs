@@ -909,6 +909,9 @@ pub fn build_router(state: AppState) -> Router {
             "/hlsv2/{infoHash}/{fileIdx}/{track}/{segment}",
             get(routes::hls::handle_hls_fmp4_segment),
         )
+        .route("/local-hls/probe", get(routes::local_hls::local_hls_probe))
+        .route("/local-hls/playlist.m3u8", get(routes::local_hls::local_hls_playlist))
+        .route("/local-hls/segment/{segment}", get(routes::local_hls::local_hls_segment))
         .route("/hlsv2/probe", get(routes::hls::probe_by_url))
         .route("/probe", get(routes::hls::probe_by_url))
         .route("/probe/{infoHash}/{fileIdx}", get(routes::hls::get_probe))

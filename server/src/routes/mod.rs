@@ -6,6 +6,7 @@ pub mod downloader;
 pub mod engine;
 pub mod ftp;
 pub mod hls;
+pub mod local_hls;
 
 pub mod nzb;
 pub mod peers;
