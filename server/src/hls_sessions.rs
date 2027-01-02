@@ -7,19 +7,24 @@
 // with SIGSTOP/SIGCONT so a paused video doesn't keep transcoding ahead.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use enginefs::hls::{HlsEngine, TranscodeConfig};
 use enginefs::process_registry::ChildRegistry;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 const MAX_FORWARD_JUMP: usize = 8;
 const RETAIN_BEHIND: usize = 24;
 const SESSION_IDLE: Duration = Duration::from_secs(600);
 const SEGMENT_TIMEOUT: Duration = Duration::from_secs(180);
 const POLL_INTERVAL: Duration = Duration::from_millis(30);
+/// How long a pause request waits with no pending segment requests before
+/// stopping ffmpeg, so a follow-up request issued by the player after
+/// receiving the previous segment doesn't get blocked by SIGSTOP.
+const PAUSE_SETTLE: Duration = Duration::from_millis(250);
 
 pub type SessionResult<T> = Result<T, (StatusCode, String)>;
 
@@ -31,6 +36,7 @@ struct SessionState {
     audio_stream_index: Option<usize>,
     input_path: Option<String>,
     paused: bool,
+    pause_requested: bool,
     stopped: bool,
     force_software: bool,
     failures: u32,
@@ -46,6 +52,30 @@ struct SessionState {
 
 struct Session {
     state: Mutex<SessionState>,
+    /// Segment requests currently being served/waiting. A pause is held off
+    /// until this reaches zero so the player isn't left with an unanswered
+    /// segment request when ffmpeg is SIGSTOP'd.
+    pending_requests: AtomicUsize,
+    request_done: Notify,
+}
+
+struct PendingRequest<'a> {
+    session: &'a Session,
+}
+
+impl<'a> PendingRequest<'a> {
+    fn new(session: &'a Session) -> Self {
+        session.pending_requests.fetch_add(1, Ordering::SeqCst);
+        Self { session }
+    }
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        if self.session.pending_requests.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.session.request_done.notify_waiters();
+        }
+    }
 }
 
 pub struct SegmentRequest {
@@ -98,6 +128,7 @@ impl HlsSessionManager {
             return Err((StatusCode::BAD_REQUEST, "Invalid session id".into()));
         }
         let session = self.get_or_create(&req.session_id).await?;
+        let _pending = PendingRequest::new(&session);
         let deadline = Instant::now() + SEGMENT_TIMEOUT;
         let mut first_iteration = true;
         let mut forward_jump = false;
@@ -118,6 +149,22 @@ impl HlsSessionManager {
                     first_iteration = false;
                 }
                 refresh_exit(&mut st).await;
+
+                // A paused session may still receive a prefetch/retry segment
+                // request from the player. Wake ffmpeg to serve it, then let
+                // finish_pause stop it again once the player goes quiet.
+                #[cfg(unix)]
+                if st.paused {
+                    if let Some(pid) = st.pid {
+                        unsafe {
+                            libc::kill(pid as i32, libc::SIGCONT);
+                        }
+                        st.paused = false;
+                        if st.pause_requested {
+                            tokio::spawn(finish_pause(session.clone()));
+                        }
+                    }
+                }
 
                 if let Some(bytes) = read_complete(&st, req.seg_index).await {
                     st.failures = 0;
@@ -196,19 +243,21 @@ impl HlsSessionManager {
         let Some(session) = self.find(id).await else {
             return Ok(());
         };
-        let mut st = session.state.lock().await;
-        if st.stopped {
-            return Ok(());
-        }
-        st.last_activity = Instant::now();
-        #[cfg(unix)]
-        if let Some(pid) = st.pid {
-            if !st.paused {
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGSTOP);
-                }
-                st.paused = true;
+        let should_spawn = {
+            let mut st = session.state.lock().await;
+            if st.stopped {
+                return Ok(());
             }
+            st.last_activity = Instant::now();
+            if st.paused || st.pause_requested || st.pid.is_none() {
+                false
+            } else {
+                st.pause_requested = true;
+                true
+            }
+        };
+        if should_spawn {
+            tokio::spawn(finish_pause(session));
         }
         Ok(())
     }
@@ -248,6 +297,7 @@ impl HlsSessionManager {
             return Ok(false);
         }
         st.last_activity = Instant::now();
+        st.pause_requested = false;
         #[cfg(unix)]
         if let Some(pid) = st.pid {
             if st.paused {
@@ -257,6 +307,7 @@ impl HlsSessionManager {
                 st.paused = false;
             }
         }
+        session.request_done.notify_waiters();
         Ok(true)
     }
 
@@ -283,6 +334,8 @@ impl HlsSessionManager {
             "idle"
         } else if st.paused {
             "paused"
+        } else if st.pause_requested {
+            "pausing"
         } else {
             "playing"
         };
@@ -316,6 +369,7 @@ impl HlsSessionManager {
                 audio_stream_index: None,
                 input_path: None,
                 paused: false,
+                pause_requested: false,
                 stopped: false,
                 force_software: false,
                 failures: 0,
@@ -326,6 +380,8 @@ impl HlsSessionManager {
                 info_hash: None,
                 file_idx: None,
             }),
+            pending_requests: AtomicUsize::new(0),
+            request_done: Notify::new(),
         });
         sessions.insert(id.to_string(), session.clone());
         Ok(session)
@@ -337,6 +393,7 @@ impl HlsSessionManager {
         };
         let mut st = session.state.lock().await;
         st.stopped = true;
+        st.pause_requested = false;
         if let Some(process) = st.process.take() {
             process.inner.kill_and_wait().await;
         }
@@ -390,6 +447,36 @@ impl HlsSessionManager {
     }
 }
 
+/// Wait until no segment request is in flight (and the player stays quiet for
+/// PAUSE_SETTLE) before sending SIGSTOP. Letting ffmpeg finish any segment a
+/// request is waiting on avoids the client's HLS loader getting stuck with a
+/// blocked request across a long pause.
+async fn finish_pause(session: Arc<Session>) {
+    loop {
+        tokio::time::sleep(PAUSE_SETTLE).await;
+        let mut st = session.state.lock().await;
+        if st.stopped || !st.pause_requested {
+            return;
+        }
+        if session.pending_requests.load(Ordering::SeqCst) > 0 {
+            drop(st);
+            let _ = tokio::time::timeout(PAUSE_SETTLE, session.request_done.notified()).await;
+            continue;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = st.pid {
+            if !st.paused {
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGSTOP);
+                }
+                st.paused = true;
+            }
+        }
+        st.pause_requested = false;
+        return;
+    }
+}
+
 fn valid_session_id(id: &str) -> bool {
     (8..=80).contains(&id.len())
         && id
@@ -405,6 +492,7 @@ async fn refresh_exit(st: &mut SessionState) {
                 st.process = None;
                 st.pid = None;
                 st.paused = false;
+                st.pause_requested = false;
             }
             Ok(None) => {}
             Err(_) => {
@@ -412,6 +500,7 @@ async fn refresh_exit(st: &mut SessionState) {
                 st.process = None;
                 st.pid = None;
                 st.paused = false;
+                st.pause_requested = false;
             }
         }
     }
@@ -447,6 +536,7 @@ async fn spawn_at(
     }
     st.pid = None;
     st.paused = false;
+    st.pause_requested = false;
     st.last_exit = None;
     if reset_failures {
         st.failures = 0;
@@ -582,6 +672,7 @@ mod tests {
                 audio_stream_index: None,
                 input_path: None,
                 paused: false,
+                pause_requested: false,
                 stopped: false,
                 force_software: false,
                 failures: 0,
@@ -592,6 +683,8 @@ mod tests {
                 info_hash: None,
                 file_idx: None,
             }),
+            pending_requests: AtomicUsize::new(0),
+            request_done: Notify::new(),
         }
     }
 
@@ -677,6 +770,73 @@ mod tests {
 
         manager.stop(id).await.unwrap();
         assert!(!manager.resume(id).await.unwrap());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pause_waits_for_pending_request_and_resume_cancels_stop() {
+        let id = "test-pause-session";
+        let dir = std::env::temp_dir().join(format!(
+            "mystremio-pause-test-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let manager = HlsSessionManager {
+            sessions: Mutex::new(HashMap::new()),
+            root: dir.clone(),
+        };
+        let session = Arc::new(test_session(dir.clone()));
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        {
+            let mut st = session.state.lock().await;
+            st.pid = Some(child.id());
+        }
+        manager
+            .sessions
+            .lock()
+            .await
+            .insert(id.to_string(), session.clone());
+
+        // A pending segment request holds off SIGSTOP.
+        let pending = PendingRequest::new(&session);
+        manager.pause(id).await.unwrap();
+        tokio::time::sleep(PAUSE_SETTLE * 3).await;
+        {
+            let st = session.state.lock().await;
+            assert!(st.pause_requested);
+            assert!(!st.paused);
+        }
+        drop(pending);
+        tokio::time::sleep(PAUSE_SETTLE * 3).await;
+        {
+            let st = session.state.lock().await;
+            assert!(!st.pause_requested);
+            assert!(st.paused);
+        }
+
+        // Resume sends SIGCONT again; a subsequent pause request can be
+        // cancelled by resume before ffmpeg is stopped.
+        assert!(manager.resume(id).await.unwrap());
+        let pending = PendingRequest::new(&session);
+        manager.pause(id).await.unwrap();
+        tokio::time::sleep(PAUSE_SETTLE).await;
+        assert!(manager.resume(id).await.unwrap());
+        tokio::time::sleep(PAUSE_SETTLE * 3).await;
+        {
+            let st = session.state.lock().await;
+            assert!(!st.pause_requested);
+            assert!(!st.paused);
+        }
+        drop(pending);
+
+        manager.stop(id).await.unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
