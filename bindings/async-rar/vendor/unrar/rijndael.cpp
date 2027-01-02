@@ -112,7 +112,7 @@ void Rijndael::Init(bool Encrypt,const byte *key,uint keyLen,const byte * initVe
   // structure memset'ed before use, these variables are not lost.
 #if defined(USE_SSE)
 
-#if defined(_MSC_VER) || defined(__ANDROID__)
+#if defined(_MSC_VER) || defined(__ANDROID__) || (defined(__APPLE__) && (defined(__x86_64__) || defined(__i386__)))
   int CPUInfo[4];
   __cpuid(CPUInfo, 0);
   if (CPUInfo[0]>=1) // Check the maximum supported cpuid function.

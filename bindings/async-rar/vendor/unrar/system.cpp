@@ -214,7 +214,7 @@ static inline void __cpuid(int CPUInfo[4], int InfoType) {
 
 SSE_VERSION GetSSEVersion()
 {
-#if defined(_MSC_VER) || defined(__ANDROID__)
+#if defined(_MSC_VER) || defined(__ANDROID__) || (defined(__APPLE__) && (defined(__x86_64__) || defined(__i386__)))
   int CPUInfo[4];
   __cpuid(CPUInfo, 0);
 
