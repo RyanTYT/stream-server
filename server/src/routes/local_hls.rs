@@ -9,12 +9,10 @@
 
 use crate::state::AppState;
 use axum::{
-    body::Body,
     extract::{Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
-use tokio_util::io::ReaderStream;
 use enginefs::hls::{HlsEngine, ProbeResult, TranscodeConfig};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -30,7 +28,6 @@ pub struct LocalPathQuery {
 pub struct LocalHlsQuery {
     pub path: String,
     pub audio: Option<usize>,
-    pub session: Option<String>,
 }
 
 type ProbeCache = HashMap<String, (u64, u64, Arc<ProbeResult>)>;
@@ -191,9 +188,6 @@ pub async fn local_hls_playlist(
     if let Some(audio) = audio_for(&probe, q.audio) {
         query.push_str(&format!("&audio={audio}"));
     }
-    if let Some(session) = q.session.as_deref().filter(|s| !s.is_empty()) {
-        query.push_str(&format!("&session={}", encode_query_value(session)));
-    }
     let mut m3u = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
     m3u.push_str(&format!("#EXT-X-TARGETDURATION:{max_duration}\n"));
     m3u.push_str("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n");
@@ -243,94 +237,15 @@ pub async fn local_hls_segment(
     let mut config = TranscodeConfig::with_hwaccel(&available_hwaccels, transcode_profile.as_deref());
     config.is_high_bit_depth = probe.has_high_bit_depth_video();
     let audio_stream_index = audio_for(&probe, q.audio);
-    let _ = &q.session;
     let input_path = path.to_string_lossy().to_string();
-    let mut child = match HlsEngine::transcode_segment(
+    crate::routes::segment_response::stream_transcoded_segment(
         &input_path,
         start,
         duration,
         audio_stream_index,
-        &config,
-        Some(&state.local_hls_procs),
+        config,
+        &state.local_hls_procs,
+        "private, max-age=3600, immutable",
     )
     .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            if config.uses_hardware_encoder() {
-                tracing::warn!(error = %e, "Local hardware transcoding spawn failed, falling back to software");
-                config.force_software_encoder("hardware spawn failed");
-                match HlsEngine::transcode_segment(
-                    &input_path,
-                    start,
-                    duration,
-                    audio_stream_index,
-                    &config,
-                    Some(&state.local_hls_procs),
-                )
-                .await
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-                    }
-                }
-            } else {
-                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-            }
-        }
-    };
-
-    if config.uses_hardware_encoder() {
-        let mut startup_failed = false;
-        for _ in 0..10 {
-            match child.inner.try_wait().await {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        startup_failed = true;
-                    }
-                    break;
-                }
-                Ok(None) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-                Err(_) => {
-                    startup_failed = true;
-                    break;
-                }
-            }
-        }
-        if startup_failed {
-            tracing::warn!("Local hardware transcoding crashed on startup, retrying with software");
-            config.force_software_encoder("hardware process crashed on startup");
-            child = match HlsEngine::transcode_segment(
-                &input_path,
-                start,
-                duration,
-                audio_stream_index,
-                &config,
-                Some(&state.local_hls_procs),
-            )
-            .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-                }
-            };
-        }
-    }
-
-    let Some(stdout) = enginefs::hls::TranscodeStream::new(child).await else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "No stdout").into_response();
-    };
-    let body = Body::from_stream(ReaderStream::new(stdout));
-    (
-        [
-            (header::CONTENT_TYPE, "video/mp2t"),
-            (header::CACHE_CONTROL, "private, max-age=3600, immutable"),
-        ],
-        body,
-    )
-        .into_response()
 }

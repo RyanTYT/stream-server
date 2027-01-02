@@ -9,7 +9,6 @@ use axum::{
 };
 use enginefs::backend::TorrentHandle;
 use serde::Deserialize;
-use tokio_util::io::ReaderStream;
 
 #[derive(Deserialize)]
 pub struct ProbeQuery {
@@ -610,92 +609,16 @@ async fn get_segment(
         transcode_input_path
     );
 
-    let mut child = match enginefs::hls::HlsEngine::transcode_segment(
+    let response = crate::routes::segment_response::stream_transcoded_segment(
         &transcode_input_path,
         start,
         duration,
         audio_stream_index,
-        &config,
-        Some(&engine.child_procs),
+        config,
+        &engine.child_procs,
+        "public, max-age=3600, immutable",
     )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            if config.uses_hardware_encoder() {
-                tracing::warn!(error = %e, "Hardware transcoding spawn failed, falling back to software");
-                config.force_software_encoder("hardware spawn failed");
-                match enginefs::hls::HlsEngine::transcode_segment(
-                    &transcode_input_path,
-                    start,
-                    duration,
-                    audio_stream_index,
-                    &config,
-                    Some(&engine.child_procs),
-                )
-                .await
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                            .into_response();
-                    }
-                }
-            } else {
-                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-            }
-        }
-    };
-
-    // If using a hardware encoder, verify the process did not crash immediately during startup
-    if config.uses_hardware_encoder() {
-        let mut startup_failed = false;
-        for _ in 0..10 {
-            match child.inner.try_wait().await {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        startup_failed = true;
-                    }
-                    break;
-                }
-                Ok(None) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-                Err(_) => {
-                    startup_failed = true;
-                    break;
-                }
-            }
-        }
-
-        if startup_failed {
-            tracing::warn!("Hardware transcoding crashed on startup, retrying with software");
-            config.force_software_encoder("hardware process crashed on startup");
-            child = match enginefs::hls::HlsEngine::transcode_segment(
-                &transcode_input_path,
-                start,
-                duration,
-                audio_stream_index,
-                &config,
-                Some(&engine.child_procs),
-            )
-            .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-                }
-            };
-        }
-    }
-
-    let stdout = match enginefs::hls::TranscodeStream::new(child).await {
-        Some(s) => s,
-        None => return (StatusCode::INTERNAL_SERVER_ERROR, "No stdout").into_response(),
-    };
-
-    let stream = ReaderStream::new(stdout);
-    let body = Body::from_stream(stream);
+    .await;
 
     tracing::info!(
         "startup: HLS segment response ready in {:?} (segment={}, start={:.2}s, duration={:.2}s)",
@@ -705,18 +628,7 @@ async fn get_segment(
         duration
     );
 
-    // MPEG-TS content type for HLS segments
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, "video/mp2t"),
-            (
-                axum::http::header::CACHE_CONTROL,
-                "public, max-age=3600, immutable",
-            ),
-        ],
-        body,
-    )
-        .into_response()
+    response
 }
 
 pub async fn hls_session_pause(
